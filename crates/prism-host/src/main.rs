@@ -1,0 +1,688 @@
+mod audio;
+mod capture;
+mod display;
+mod encoder;
+mod input;
+
+use anyhow::Result;
+use capture::ScreenCapturer;
+use clap::Parser;
+use display::{
+    enumerate_monitors, install_elevated_service, uninstall_elevated_service, DisplaySessionGuard,
+};
+use encoder::{detect_capabilities, now_us, EncoderCapabilities, VideoEncoderEngine};
+use input::InputInjector;
+use parking_lot::Mutex;
+use prism_net::{
+    open_video_stream, read_control, recv_uni_stream, send_audio_frame, write_control,
+    write_video_stream_frame, HostNetEndpoint, UniStreamItem,
+};
+use prism_proto::{
+    format_peer_id, hash_password, parse_peer_id, AuthResponse, ControlMessage, StreamConfig,
+    TransportMode,
+};
+use rand::Rng;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "prism-host",
+    about = "PrismDesk Windows 4:4:4 true-color remote desktop host"
+)]
+struct Args {
+    /// Local UDP address to listen on (default [::]:19445 dual-stack IPv4+IPv6)
+    #[arg(short, long, default_value = "[::]:19445")]
+    bind: SocketAddr,
+
+    /// Optional public prism-server signaling/relay address (e.g. 1.2.3.4:19444)
+    #[arg(short, long)]
+    server: Option<SocketAddr>,
+
+    /// 9-digit Peer ID (auto-generated if omitted)
+    #[arg(long)]
+    id: Option<String>,
+
+    /// Connection password (auto-generated if omitted)
+    #[arg(short, long)]
+    password: Option<String>,
+
+    /// Monitor index to capture (0 = primary display)
+    #[arg(long, default_value_t = 0)]
+    monitor: u32,
+
+    /// Use synthetic 4:4:4 sharpness test pattern instead of DXGI desktop capture
+    #[arg(long, default_value_t = false)]
+    test_pattern: bool,
+
+    /// Disable OS input injection (view-only mode for safe testing)
+    #[arg(long, default_value_t = false)]
+    view_only: bool,
+
+    /// Install elevated Windows logon service (enables UAC & Lock Screen remote control)
+    #[arg(long, default_value_t = false)]
+    install_service: bool,
+
+    /// Remove elevated Windows logon service
+    #[arg(long, default_value_t = false)]
+    uninstall_service: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        // Enable Per-Monitor V2 DPI awareness so capture gets native 2K/4K physical pixels
+        // and DXGI Desktop Duplication works properly on HiDPI / hybrid-GPU laptops.
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    let peer_id = match args.id.as_deref().and_then(parse_peer_id) {
+        Some(id) => id,
+        None => rand::thread_rng().gen_range(100_000_000..999_999_999),
+    };
+    let password = args.password.unwrap_or_else(generate_password);
+
+    if args.uninstall_service {
+        uninstall_elevated_service()?;
+        println!("已卸载 PrismDeskHostService 高权限开机服务。");
+        return Ok(());
+    }
+    if args.install_service {
+        let srv_str = args.server.map(|s| s.to_string());
+        install_elevated_service(srv_str.as_deref(), peer_id, &password)?;
+        println!(
+            "已注册高权限开机服务 PrismDeskHostService (ID: {}, 密码: {})。",
+            format_peer_id(peer_id),
+            password
+        );
+        return Ok(());
+    }
+
+    let expected_hash = hash_password(peer_id, &password);
+    let expected_direct_hash = hash_password(0, &password);
+
+    let caps = detect_capabilities();
+    // Try dual-stack [::]:port first; fall back to 0.0.0.0:port if IPv6 is disabled on the OS
+    let host_net = match HostNetEndpoint::bind(args.bind, peer_id, args.server).await {
+        Ok(ep) => Arc::new(ep),
+        Err(e) if args.bind.is_ipv6() => {
+            warn!(error = %e, "Dual-stack IPv6 bind failed, falling back to IPv4");
+            let v4: SocketAddr = format!("0.0.0.0:{}", args.bind.port()).parse()?;
+            Arc::new(HostNetEndpoint::bind(v4, peer_id, args.server).await?)
+        }
+        Err(e) => return Err(e),
+    };
+
+    let candidates = host_net.socket.local_candidates();
+    let lan_v4 = candidates
+        .iter()
+        .find(|a| a.is_ipv4() && !a.ip().is_loopback())
+        .copied()
+        .unwrap_or(host_net.local_addr);
+    let pub_v6 = candidates.iter().find(|a| a.is_ipv6()).copied();
+
+    println!("============================================================");
+    println!("  PrismDesk Host v0.2 (4:4:4 原画 + 音频 + 剪贴板 + 拖拽传输)");
+    println!("------------------------------------------------------------");
+    println!("  设备 ID (Peer ID) : {}", format_peer_id(peer_id));
+    println!("  连接密码 (Pass)   : {}", password);
+    println!("  局域网 IPv4 直连  : {}", lan_v4);
+    if let Some(v6) = pub_v6 {
+        println!("  公网 IPv6 直连    : {}", v6);
+    }
+    if let Some(srv) = args.server {
+        println!("  公网信令/中继服   : {}", srv);
+    } else {
+        println!("  公网信令/中继服   : 未配置 (可用 --server <ip:port> 开启穿透)");
+    }
+    println!(
+        "  可用原画编码器    : {}",
+        caps.available_codecs
+            .iter()
+            .map(|c| c.display_name())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    println!("============================================================");
+
+    while let Some(incoming) = host_net.endpoint.accept().await {
+        let host_net = host_net.clone();
+        let caps = caps.clone();
+        let monitor = args.monitor;
+        let test_pattern = args.test_pattern;
+        let view_only = args.view_only;
+
+        tokio::spawn(async move {
+            match incoming.await {
+                Ok(conn) => {
+                    let remote = conn.remote_address();
+                    let transport = host_net.transport_mode_for(remote);
+                    info!(%remote, %transport, "Accepted incoming QUIC peer");
+                    if let Err(e) = handle_client_session(
+                        conn,
+                        transport,
+                        peer_id,
+                        expected_hash,
+                        expected_direct_hash,
+                        caps,
+                        monitor,
+                        test_pattern,
+                        view_only,
+                    )
+                    .await
+                    {
+                        warn!(%remote, error = %e, "Client session ended");
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "Incoming QUIC handshake failed");
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_client_session(
+    conn: quinn::Connection,
+    transport: TransportMode,
+    peer_id: u64,
+    expected_hash: [u8; 32],
+    expected_direct_hash: [u8; 32],
+    caps: EncoderCapabilities,
+    initial_monitor: u32,
+    test_pattern: bool,
+    view_only: bool,
+) -> Result<()> {
+    let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
+
+    // 1. Authenticate client
+    let auth_req = match read_control(&mut ctrl_recv).await? {
+        ControlMessage::AuthRequest(req) => req,
+        other => anyhow::bail!("expected AuthRequest, got {other:?}"),
+    };
+
+    let password_ok = auth_req.password_hash == expected_hash
+        || (auth_req.peer_id == 0 && auth_req.password_hash == expected_direct_hash);
+
+    let monitors = enumerate_monitors();
+
+    if !password_ok {
+        let _ = write_control(
+            &mut ctrl_send,
+            &ControlMessage::AuthResponse(AuthResponse {
+                ok: false,
+                reason: Some("设备 ID 或连接密码错误".to_string()),
+                host_name: host_machine_name(),
+                screen_width: 0,
+                screen_height: 0,
+                active_codec: prism_proto::VideoCodec::LosslessRgbTile,
+                color_space: prism_proto::ColorSpace::Bgra8,
+                available_codecs: caps.available_codecs.clone(),
+                monitors,
+                audio_available: cfg!(windows),
+            }),
+        )
+        .await;
+        let _ = ctrl_send.finish();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        anyhow::bail!("client authentication failed");
+    }
+
+    // 2. Initialize DXGI capture & encoder (report any error cleanly back to client before closing)
+    let capturer = match ScreenCapturer::new(initial_monitor, test_pattern) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = write_control(
+                &mut ctrl_send,
+                &ControlMessage::AuthResponse(AuthResponse {
+                    ok: false,
+                    reason: Some(format!("桌面采集初始化失败: {e:#}")),
+                    host_name: host_machine_name(),
+                    screen_width: 0,
+                    screen_height: 0,
+                    active_codec: prism_proto::VideoCodec::LosslessRgbTile,
+                    color_space: prism_proto::ColorSpace::Bgra8,
+                    available_codecs: caps.available_codecs.clone(),
+                    monitors,
+                    audio_available: cfg!(windows),
+                }),
+            )
+            .await;
+            let _ = ctrl_send.finish();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            return Err(e);
+        }
+    };
+    let (init_w, init_h) = capturer.dimensions();
+    let encoder = match VideoEncoderEngine::new(caps.clone(), auth_req.preferred_config, init_w, init_h) {
+        Ok(enc) => enc,
+        Err(e) => {
+            let _ = write_control(
+                &mut ctrl_send,
+                &ControlMessage::AuthResponse(AuthResponse {
+                    ok: false,
+                    reason: Some(format!("视频编码器初始化失败: {e:#}")),
+                    host_name: host_machine_name(),
+                    screen_width: init_w,
+                    screen_height: init_h,
+                    active_codec: prism_proto::VideoCodec::LosslessRgbTile,
+                    color_space: prism_proto::ColorSpace::Bgra8,
+                    available_codecs: caps.available_codecs.clone(),
+                    monitors,
+                    audio_available: cfg!(windows),
+                }),
+            )
+            .await;
+            let _ = ctrl_send.finish();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            return Err(e);
+        }
+    };
+    let active_codec = encoder.active_codec();
+    let color_space = encoder.color_space();
+
+    info!(
+        client = %auth_req.client_name,
+        width = init_w,
+        height = init_h,
+        codec = ?active_codec,
+        monitors = monitors.len(),
+        %transport,
+        "Client authenticated; starting 4:4:4 + studio audio stream"
+    );
+
+    write_control(
+        &mut ctrl_send,
+        &ControlMessage::AuthResponse(AuthResponse {
+            ok: true,
+            reason: None,
+            host_name: host_machine_name(),
+            screen_width: init_w,
+            screen_height: init_h,
+            active_codec,
+            color_space,
+            available_codecs: caps.available_codecs.clone(),
+            monitors,
+            audio_available: cfg!(windows),
+        }),
+    )
+    .await?;
+
+    // Shared control outbound channel
+    let (ctrl_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let send_task = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if write_control(&mut ctrl_send, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Session lifecycle & shared command slots
+    let running = Arc::new(AtomicBool::new(true));
+    let audio_enabled = Arc::new(AtomicBool::new(true));
+    let pending_config: Arc<Mutex<Option<StreamConfig>>> = Arc::new(Mutex::new(None));
+    let pending_monitor: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let keyframe_requested = Arc::new(AtomicBool::new(true));
+    let last_clipboard: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+    // === Task A: WASAPI Studio Lossless Audio Capture & Sender ===
+    let (audio_tx, mut audio_rx) = mpsc::channel(8);
+    audio::spawn_audio_capture(running.clone(), audio_enabled.clone(), audio_tx);
+    let conn_audio = conn.clone();
+    let audio_task = tokio::spawn(async move {
+        while let Some(frame) = audio_rx.recv().await {
+            if send_audio_frame(&conn_audio, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // === Task B: Host Clipboard Watcher (Windows -> Client) ===
+    let clip_running = running.clone();
+    let clip_ctrl_tx = ctrl_tx.clone();
+    let clip_last = last_clipboard.clone();
+    let clip_thread = std::thread::spawn(move || {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return;
+        };
+        if let Ok(cur) = cb.get_text() {
+            *clip_last.lock() = cur;
+        }
+        while clip_running.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(450));
+            if let Ok(text) = cb.get_text() {
+                if !text.is_empty() && text.len() <= 512 * 1024 {
+                    let mut guard = clip_last.lock();
+                    if *guard != text {
+                        *guard = text.clone();
+                        let _ = clip_ctrl_tx.send(ControlMessage::ClipboardText { text });
+                    }
+                }
+            }
+        }
+    });
+
+    // === Task C: Incoming Drag-and-Drop File Receiver ===
+    let conn_files = conn.clone();
+    let file_ctrl_tx = ctrl_tx.clone();
+    let file_task = tokio::spawn(async move {
+        while let Ok(uni) = conn_files.accept_uni().await {
+            let ctrl_tx = file_ctrl_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(UniStreamItem::File { file_name, data }) = recv_uni_stream(uni).await {
+                    match save_received_file(&file_name, &data) {
+                        Ok(saved_path) => {
+                            info!(%file_name, bytes = data.len(), path = %saved_path.display(), "Saved dragged file from client");
+                            let _ = ctrl_tx.send(ControlMessage::FileReceived {
+                                file_name,
+                                saved_path: saved_path.display().to_string(),
+                                size_bytes: data.len() as u64,
+                            });
+                        }
+                        Err(e) => warn!(error = %e, %file_name, "Failed to save incoming file"),
+                    }
+                }
+            });
+        }
+    });
+
+    // === Task D: Dedicated OS Thread for DXGI Capture + 4:4:4 Encoding ===
+    // Capacity 1 + blocking_send provides strict sender-side backpressure:
+    // capture NEVER gets more than 1 frame ahead of Wi-Fi transmission (zero bufferbloat!).
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
+    let cap_running = running.clone();
+    let cap_cfg = pending_config.clone();
+    let cap_mon = pending_monitor.clone();
+    let cap_kf = keyframe_requested.clone();
+    let cap_ctrl_tx = ctrl_tx.clone();
+    let initial_fps = auth_req.preferred_config.target_fps.max(15).min(240);
+
+    let capture_thread = std::thread::spawn(move || {
+        let mut capturer = capturer;
+        let mut encoder = encoder;
+        let mut target_fps = initial_fps;
+        let mut last_dims = (init_w, init_h);
+        let mut stats_window = Instant::now();
+        let mut frames_in_window = 0u32;
+        let mut bytes_in_window = 0usize;
+        let mut total_cap_us = 0u64;
+        let mut total_enc_us = 0u64;
+
+        while cap_running.load(Ordering::Relaxed) {
+            if let Some(new_mon) = cap_mon.lock().take() {
+                match ScreenCapturer::new(new_mon, test_pattern) {
+                    Ok(new_cap) => {
+                        let (w, h) = new_cap.dimensions();
+                        capturer = new_cap;
+                        last_dims = (w, h);
+                        cap_kf.store(true, Ordering::Release);
+                        let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
+                            width: w,
+                            height: h,
+                            active_codec: encoder.active_codec(),
+                            color_space: encoder.color_space(),
+                        });
+                        info!(monitor = new_mon, w, h, "Switched active capture monitor");
+                    }
+                    Err(e) => warn!(error = %e, monitor = new_mon, "Failed to switch monitor"),
+                }
+            }
+
+            if let Some(new_cfg) = cap_cfg.lock().take() {
+                target_fps = new_cfg.target_fps.max(15).min(240);
+                let (w, h) = capturer.dimensions();
+                if let Err(e) = encoder.reconfigure(new_cfg, w, h) {
+                    error!(error = %e, "Failed to reconfigure encoder");
+                } else {
+                    let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
+                        width: w,
+                        height: h,
+                        active_codec: encoder.active_codec(),
+                        color_space: encoder.color_space(),
+                    });
+                }
+            }
+
+            let frame_interval = Duration::from_micros(1_000_000 / (target_fps as u64).max(1));
+            let loop_start = Instant::now();
+
+            let cap_t0 = Instant::now();
+            let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
+            let captured = match capturer.capture(timeout_ms) {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!(error = %e, "Screen capture error");
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+            let cap_us = cap_t0.elapsed().as_micros() as u64;
+
+            if (captured.width, captured.height) != last_dims {
+                last_dims = (captured.width, captured.height);
+                let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
+                    width: captured.width,
+                    height: captured.height,
+                    active_codec: encoder.active_codec(),
+                    color_space: encoder.color_space(),
+                });
+            }
+
+            let force_kf = cap_kf.swap(false, Ordering::AcqRel);
+            let enc_t0 = Instant::now();
+            match encoder.encode_bgra(&captured.bgra, captured.width, captured.height, force_kf) {
+                Ok(encoded_list) => {
+                    let enc_us = enc_t0.elapsed().as_micros() as u64;
+                    for frame in encoded_list {
+                        frames_in_window += 1;
+                        bytes_in_window += frame.data.len();
+                        total_cap_us += cap_us;
+                        total_enc_us += enc_us;
+                        if frame_tx.blocking_send(frame).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "Video encode failed");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+
+            if stats_window.elapsed() >= Duration::from_secs(1) {
+                let secs = stats_window.elapsed().as_secs_f32().max(0.001);
+                let fps = frames_in_window as f32 / secs;
+                let bitrate_kbps = ((bytes_in_window as f64 * 8.0) / 1000.0 / secs as f64) as u32;
+                let avg_cap = if frames_in_window > 0 {
+                    (total_cap_us / frames_in_window as u64) as u32
+                } else {
+                    0
+                };
+                let avg_enc = if frames_in_window > 0 {
+                    (total_enc_us / frames_in_window as u64) as u32
+                } else {
+                    0
+                };
+                let _ = cap_ctrl_tx.send(ControlMessage::HostStats {
+                    capture_us: avg_cap,
+                    encode_us: avg_enc,
+                    bitrate_kbps,
+                    fps,
+                    transport,
+                });
+                stats_window = Instant::now();
+                frames_in_window = 0;
+                bytes_in_window = 0;
+                total_cap_us = 0;
+                total_enc_us = 0;
+            }
+
+            let elapsed = loop_start.elapsed();
+            if elapsed < frame_interval {
+                std::thread::sleep(frame_interval - elapsed);
+            }
+        }
+    });
+
+    // Single persistent strictly-ordered QUIC video stream (zero per-frame stream overhead, zero out-of-order stutters!)
+    let conn_video = conn.clone();
+    let video_task = tokio::spawn(async move {
+        let mut video_uni = match open_video_stream(&conn_video).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "Failed to open persistent video stream");
+                return;
+            }
+        };
+        while let Some(frame) = frame_rx.recv().await {
+            if let Err(e) = write_video_stream_frame(&mut video_uni, &frame).await {
+                warn!(error = %e, "Failed to send video frame");
+                break;
+            }
+        }
+    });
+
+    // Control, input, clipboard & display management loop
+    let mut injector = InputInjector::new();
+    let mut display_guard = DisplaySessionGuard::new();
+    let mut active_monitor = initial_monitor;
+    let _ = peer_id;
+
+    while let Ok(msg) = read_control(&mut ctrl_recv).await {
+        match msg {
+            ControlMessage::Input(ev) => {
+                if !view_only {
+                    injector.handle_event(ev);
+                }
+            }
+            ControlMessage::SetStreamConfig(cfg) => {
+                *pending_config.lock() = Some(cfg);
+            }
+            ControlMessage::RequestKeyFrame => {
+                keyframe_requested.store(true, Ordering::Release);
+            }
+            ControlMessage::Ping { client_ts_us } => {
+                let _ = ctrl_tx.send(ControlMessage::Pong {
+                    client_ts_us,
+                    host_ts_us: now_us(),
+                });
+            }
+            ControlMessage::ClipboardText { text } => {
+                if !view_only {
+                    *last_clipboard.lock() = text.clone();
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(text);
+                    }
+                }
+            }
+            ControlMessage::SwitchMonitor { monitor_index } => {
+                active_monitor = monitor_index;
+                *pending_monitor.lock() = Some(monitor_index);
+            }
+            ControlMessage::SetDisplayMode {
+                width,
+                height,
+                refresh_hz,
+            } => {
+                if !view_only {
+                    if let Err(e) =
+                        display_guard.set_display_mode(active_monitor, width, height, refresh_hz)
+                    {
+                        warn!(error = %e, "SetDisplayMode failed");
+                    } else {
+                        keyframe_requested.store(true, Ordering::Release);
+                    }
+                }
+            }
+            ControlMessage::SetPrivacyScreen { enabled } => {
+                if !view_only {
+                    display_guard.set_privacy_screen(enabled);
+                }
+            }
+            ControlMessage::SetAudioEnabled { enabled } => {
+                audio_enabled.store(enabled, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    // Cleanup on disconnect (automatically releases held keys, restores display resolution & screen power!)
+    injector.release_all();
+    drop(display_guard);
+    running.store(false, Ordering::Relaxed);
+    video_task.abort();
+    audio_task.abort();
+    file_task.abort();
+    send_task.abort();
+    let _ = capture_thread.join();
+    let _ = clip_thread.join();
+    Ok(())
+}
+
+fn save_received_file(file_name: &str, data: &[u8]) -> Result<PathBuf> {
+    let base_name = std::path::Path::new(file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("received_file.bin");
+
+    let desktop = std::env::var("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Desktop").join("PrismDesk-Received"))
+        .unwrap_or_else(|_| PathBuf::from("PrismDesk-Received"));
+    std::fs::create_dir_all(&desktop)?;
+
+    let mut target = desktop.join(base_name);
+    if target.exists() {
+        let stem = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let ext = target
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        target = desktop.join(format!("{stem}-{}{ext}", now_us() % 100_000));
+    }
+    std::fs::write(&target, data)?;
+    Ok(target)
+}
+
+fn generate_password() -> String {
+    const CHARS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut rng = rand::thread_rng();
+    let part = |rng: &mut rand::rngs::ThreadRng| -> String {
+        (0..4)
+            .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+            .collect()
+    };
+    format!("{}-{}", part(&mut rng), part(&mut rng))
+}
+
+fn host_machine_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Windows-Host".to_string())
+}

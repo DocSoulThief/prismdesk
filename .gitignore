@@ -1,0 +1,9 @@
+/target
+/dist
+/*.zip
+/*.log
+/*.err
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db

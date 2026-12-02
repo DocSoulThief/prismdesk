@@ -1,0 +1,100 @@
+name: Build PrismDesk Apps (macOS Universal / Windows / Linux)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build-macos-universal:
+    name: macOS Universal (Apple Silicon + Intel) PrismDesk.app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build Universal PrismDesk.app
+        run: |
+          cargo build --release -p prism-client --target aarch64-apple-darwin
+          cargo build --release -p prism-client --target x86_64-apple-darwin
+
+          APP_DIR="dist/PrismDesk.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          lipo -create \
+            target/aarch64-apple-darwin/release/PrismDesk \
+            target/x86_64-apple-darwin/release/PrismDesk \
+            -output "$APP_DIR/Contents/MacOS/PrismDesk"
+          chmod +x "$APP_DIR/Contents/MacOS/PrismDesk"
+
+          cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleName</key>
+              <string>PrismDesk</string>
+              <key>CFBundleDisplayName</key>
+              <string>PrismDesk</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.prismdesk.client</string>
+              <key>CFBundleVersion</key>
+              <string>0.2.2</string>
+              <key>CFBundleShortVersionString</key>
+              <string>0.2.2</string>
+              <key>CFBundleExecutable</key>
+              <string>PrismDesk</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>NSLocalNetworkUsageDescription</key>
+              <string>PrismDesk 需要访问本地网络以直连局域网内的远程主机。</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSSupportsAutomaticGraphicsSwitching</key>
+              <false/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so macOS Gatekeeper handles the bundle cleanly
+          codesign --force --deep --sign - "$APP_DIR"
+
+          cd dist && zip -r ../PrismDesk-macOS-Universal.zip PrismDesk.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PrismDesk-macOS-Universal
+          path: PrismDesk-macOS-Universal.zip
+
+  build-windows-x64:
+    name: Windows x64 (PrismDesk.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build & Package Windows Portable App
+        shell: pwsh
+        run: |
+          cargo build --release --workspace
+          New-Item -ItemType Directory -Force dist/PrismDesk-Windows | Out-Null
+          Copy-Item target/release/PrismDesk.exe, target/release/prism-host.exe, target/release/prism-server.exe dist/PrismDesk-Windows/
+          Compress-Archive -Path dist/PrismDesk-Windows/* -DestinationPath PrismDesk-Windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PrismDesk-Windows-x64
+          path: PrismDesk-Windows-x64.zip
+
+  build-linux-server:
+    name: Linux x64 Signaling & Relay Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build prism-server
+        run: |
+          cargo build --release -p prism-server
+          tar -czf prism-server-linux-x64.tar.gz -C target/release prism-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prism-server-linux-x64
+          path: prism-server-linux-x64.tar.gz

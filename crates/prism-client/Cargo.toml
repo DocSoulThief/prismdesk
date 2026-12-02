@@ -1,0 +1,32 @@
+[package]
+name = "prism-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "PrismDesk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arboard.workspace = true
+bytemuck = { version = "1.18", features = ["derive"] }
+clap.workspace = true
+cpal = "0.15"
+crossbeam-channel.workspace = true
+egui = "0.29"
+egui-wgpu = "0.29"
+egui-winit = "0.29"
+parking_lot.workspace = true
+pollster = "0.3"
+prism-net.workspace = true
+prism-proto.workspace = true
+quinn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu = "22"
+winit = "0.30"
