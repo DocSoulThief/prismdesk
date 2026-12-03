@@ -343,7 +343,7 @@ async fn handle_client_session(
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let pending_config: Arc<Mutex<Option<StreamConfig>>> = Arc::new(Mutex::new(None));
     let pending_monitor: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-    let keyframe_requested = Arc::new(AtomicBool::new(true));
+    let keyframe_requested = Arc::new(AtomicBool::new(false));
     let last_clipboard: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
 
     // === Task A: WASAPI Studio Lossless Audio Capture & Sender ===
@@ -423,6 +423,7 @@ async fn handle_client_session(
         let mut encoder = encoder;
         let mut target_fps = initial_fps;
         let mut last_dims = (init_w, init_h);
+        let mut frame_buf: Vec<u8> = Vec::with_capacity((init_w as usize) * (init_h as usize) * 4);
         let mut stats_window = Instant::now();
         let mut frames_in_window = 0u32;
         let mut bytes_in_window = 0usize;
@@ -469,8 +470,8 @@ async fn handle_client_session(
 
             let cap_t0 = Instant::now();
             let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
-            let captured = match capturer.capture(timeout_ms) {
-                Ok(Some(f)) => f,
+            let (cap_w, cap_h) = match capturer.capture_into(timeout_ms, &mut frame_buf) {
+                Ok(Some(dims)) => dims,
                 Ok(None) => continue,
                 Err(e) => {
                     warn!(error = %e, "Screen capture error");
@@ -480,11 +481,11 @@ async fn handle_client_session(
             };
             let cap_us = cap_t0.elapsed().as_micros() as u64;
 
-            if (captured.width, captured.height) != last_dims {
-                last_dims = (captured.width, captured.height);
+            if (cap_w, cap_h) != last_dims {
+                last_dims = (cap_w, cap_h);
                 let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
-                    width: captured.width,
-                    height: captured.height,
+                    width: cap_w,
+                    height: cap_h,
                     active_codec: encoder.active_codec(),
                     color_space: encoder.color_space(),
                 });
@@ -492,7 +493,7 @@ async fn handle_client_session(
 
             let force_kf = cap_kf.swap(false, Ordering::AcqRel);
             let enc_t0 = Instant::now();
-            match encoder.encode_bgra(&captured.bgra, captured.width, captured.height, force_kf) {
+            match encoder.encode_bgra(&frame_buf, cap_w, cap_h, force_kf) {
                 Ok(encoded_list) => {
                     let enc_us = enc_t0.elapsed().as_micros() as u64;
                     for frame in encoded_list {

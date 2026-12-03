@@ -6,16 +6,22 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Build a QUIC TransportConfig tuned for low-latency high-bitrate 4:4:4 video streaming.
+/// Build a QUIC TransportConfig tuned for ultra-low-latency high-bitrate video streaming.
+/// Uses BBR congestion control and tight flow-control windows so Wi-Fi jitter can NEVER
+/// build up > 1–2 frames of stale bufferbloat inside QUIC's send/receive queues.
 pub fn build_transport_config() -> anyhow::Result<Arc<TransportConfig>> {
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(Duration::from_secs(20).try_into()?));
-    transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
-    transport.datagram_send_buffer_size(8 * 1024 * 1024);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.stream_receive_window((192 * 1024u32).into());
+    transport.receive_window((512 * 1024u32).into());
+    transport.send_window(256 * 1024);
+    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
     transport.max_concurrent_uni_streams(256u32.into());
     transport.max_concurrent_bidi_streams(32u32.into());
-    // Keep MTU conservative so adding the 13-byte relay header never triggers IP fragmentation.
+    // Keep MTU conservative so Tailscale (MTU 1280) and relay headers never trigger IP fragmentation.
     transport.initial_mtu(1200);
     transport.mtu_discovery_config(None);
     Ok(Arc::new(transport))

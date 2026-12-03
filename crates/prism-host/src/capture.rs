@@ -1,6 +1,7 @@
 use anyhow::Result;
 
 /// A captured desktop frame in tightly-packed BGRA8 format (4 bytes per pixel).
+#[allow(dead_code)]
 pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
@@ -56,14 +57,33 @@ impl ScreenCapturer {
         }
     }
 
-    /// Capture next frame. Returns `Ok(None)` when no desktop update occurred within `timeout_ms`.
-    pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+    /// Capture next frame into a caller-reused BGRA buffer (eliminates 885 MB/s per-frame heap zero-fill!).
+    /// Returns `Ok(None)` when no desktop update occurred within `timeout_ms`.
+    pub fn capture_into(
+        &mut self,
+        timeout_ms: u32,
+        out_bgra: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32)>> {
         match self {
             #[cfg(windows)]
-            Self::Dxgi(c) => c.capture(timeout_ms),
+            Self::Dxgi(c) => c.capture_into(timeout_ms, out_bgra),
             #[cfg(windows)]
-            Self::Gdi(c) => Ok(Some(c.capture()?)),
-            Self::TestPattern(c) => Ok(Some(c.next_frame())),
+            Self::Gdi(c) => Ok(Some(c.capture_into(out_bgra)?)),
+            Self::TestPattern(c) => Ok(Some(c.next_frame_into(out_bgra))),
+        }
+    }
+
+    /// Capture next frame. Returns `Ok(None)` when no desktop update occurred within `timeout_ms`.
+    #[allow(dead_code)]
+    pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        let mut bgra = Vec::new();
+        match self.capture_into(timeout_ms, &mut bgra)? {
+            Some((width, height)) => Ok(Some(CapturedFrame {
+                width,
+                height,
+                bgra,
+            })),
+            None => Ok(None),
         }
     }
 }
@@ -85,10 +105,10 @@ impl TestPatternCapturer {
         }
     }
 
-    pub fn next_frame(&mut self) -> CapturedFrame {
+    pub fn next_frame_into(&mut self, bgra: &mut Vec<u8>) -> (u32, u32) {
         let w = self.width as usize;
         let h = self.height as usize;
-        let mut bgra = vec![0u8; w * h * 4];
+        bgra.resize(w * h * 4, 0);
         let shift = (self.tick * 4) as usize;
         self.tick = self.tick.wrapping_add(1);
 
@@ -128,17 +148,12 @@ impl TestPatternCapturer {
             }
         }
 
-        CapturedFrame {
-            width: self.width,
-            height: self.height,
-            bgra,
-        }
+        (self.width, self.height)
     }
 }
 
 #[cfg(windows)]
 mod dxgi_impl {
-    use super::CapturedFrame;
     use anyhow::{anyhow, Context, Result};
     use tracing::{info, warn};
     use windows::core::Interface;
@@ -280,7 +295,11 @@ mod dxgi_impl {
             Ok(tex)
         }
 
-        pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        pub fn capture_into(
+            &mut self,
+            timeout_ms: u32,
+            bgra: &mut Vec<u8>,
+        ) -> Result<Option<(u32, u32)>> {
             unsafe {
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
@@ -314,7 +333,7 @@ mod dxgi_impl {
                     }
                 };
 
-                let result = (|| -> Result<CapturedFrame> {
+                let result = (|| -> Result<(u32, u32)> {
                     let desktop_tex: ID3D11Texture2D = res.cast()?;
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     desktop_tex.GetDesc(&mut desc);
@@ -331,11 +350,14 @@ mod dxgi_impl {
                     let h = desc.Height as usize;
                     let row_bytes = w * 4;
                     let pitch = mapped.RowPitch as usize;
-                    let mut bgra = vec![0u8; row_bytes * h];
+                    let total = row_bytes * h;
+                    if bgra.len() != total {
+                        bgra.resize(total, 0);
+                    }
                     let src_base = mapped.pData as *const u8;
 
                     if pitch == row_bytes {
-                        std::ptr::copy_nonoverlapping(src_base, bgra.as_mut_ptr(), row_bytes * h);
+                        std::ptr::copy_nonoverlapping(src_base, bgra.as_mut_ptr(), total);
                     } else {
                         for y in 0..h {
                             std::ptr::copy_nonoverlapping(
@@ -347,11 +369,7 @@ mod dxgi_impl {
                     }
 
                     self.context.Unmap(&staging, 0);
-                    Ok(CapturedFrame {
-                        width: desc.Width,
-                        height: desc.Height,
-                        bgra,
-                    })
+                    Ok((desc.Width, desc.Height))
                 })();
 
                 let _ = self.duplication.ReleaseFrame();
@@ -363,7 +381,6 @@ mod dxgi_impl {
 
 #[cfg(windows)]
 mod gdi_impl {
-    use super::CapturedFrame;
     use anyhow::{anyhow, Result};
     use std::ffi::c_void;
     use tracing::info;
@@ -446,7 +463,7 @@ mod gdi_impl {
             }
         }
 
-        pub fn capture(&mut self) -> Result<CapturedFrame> {
+        pub fn capture_into(&mut self, bgra: &mut Vec<u8>) -> Result<(u32, u32)> {
             unsafe {
                 let screen_dc = GetDC(None);
                 if screen_dc.is_invalid() {
@@ -467,13 +484,11 @@ mod gdi_impl {
                 res?;
 
                 let total = (self.width as usize) * (self.height as usize) * 4;
-                let mut bgra = vec![0u8; total];
+                if bgra.len() != total {
+                    bgra.resize(total, 0);
+                }
                 std::ptr::copy_nonoverlapping(self.bits_ptr, bgra.as_mut_ptr(), total);
-                Ok(CapturedFrame {
-                    width: self.width,
-                    height: self.height,
-                    bgra,
-                })
+                Ok((self.width, self.height))
             }
         }
     }

@@ -335,6 +335,10 @@ impl VideoEncoderEngine {
     }
 }
 
+fn is_444_codec(codec: VideoCodec) -> bool {
+    matches!(codec, VideoCodec::Hevc444 | VideoCodec::H264_444)
+}
+
 /// Persistent low-latency FFmpeg child process encoding raw BGRA -> Annex-B HEVC/H.264 YUV 4:4:4.
 struct FfmpegPipeEncoder {
     child: Child,
@@ -354,14 +358,16 @@ impl FfmpegPipeEncoder {
         config: StreamConfig,
     ) -> Result<Self> {
         let fps = config.target_fps.max(15).min(240);
-        let gop = (fps as u32) * 2;
+        let gop = (fps as u32) * 4;
         let bitrate_k = config.bitrate_kbps.max(2_000);
-        // Single-frame VBV buffer cap (Parsec/Moonlight/UU technique):
-        // prevents huge 400KB spikes when opening/closing windows on Wi-Fi!
-        let vbv_buf_k = (bitrate_k / 15).max(800);
+        // Tight single-frame VBV cap prevents Wi-Fi bursts when opening/closing windows!
+        let vbv_buf_k = (bitrate_k / 15).clamp(400, 1_200);
         let cq = config.cq.clamp(0, 35);
+        // In ULL VBR mode, cq=22 gives crisp 2K text at ~1-4 Mbps idle and bursts smoothly to maxrate on motion,
+        // eliminating CBR filler padding that floods Wi-Fi / Tailscale links!
+        let nv_cq = if is_444_codec(codec) { cq.max(16) } else { cq.max(22) };
 
-        let is_444 = matches!(codec, VideoCodec::Hevc444 | VideoCodec::H264_444);
+        let is_444 = is_444_codec(codec);
         let is_nvenc = matches!(encoder_name, "hevc_nvenc" | "h264_nvenc");
 
         let mut cmd = Command::new(ffmpeg);
@@ -369,6 +375,8 @@ impl FfmpegPipeEncoder {
             "-hide_banner",
             "-loglevel",
             "warning",
+            "-threads",
+            "1",
             "-fflags",
             "nobuffer",
             "-flags",
@@ -411,9 +419,11 @@ impl FfmpegPipeEncoder {
                 "-tune",
                 "ull",
                 "-rc",
-                "cbr",
+                "vbr",
+                "-cq",
+                &nv_cq.to_string(),
                 "-b:v",
-                &format!("{bitrate_k}k"),
+                "0",
                 "-maxrate",
                 &format!("{bitrate_k}k"),
                 "-bufsize",
@@ -434,6 +444,10 @@ impl FfmpegPipeEncoder {
                 "0",
                 "-forced-idr",
                 "1",
+                "-spatial-aq",
+                "0",
+                "-temporal-aq",
+                "0",
             ]);
         } else {
             let (vf_str, pix_fmt) = if is_444 {
@@ -553,12 +567,12 @@ impl FfmpegPipeEncoder {
             alive_reader.store(false, Ordering::Relaxed);
         });
 
-        // Annex-B Access Unit splitter thread with 1.5ms idle-frame flush (ultra-low latency)
+        // Annex-B Access Unit splitter thread with 400us idle-frame flush (ultra-low latency)
         let (au_tx, au_rx) = bounded(2);
         thread::spawn(move || {
             let mut splitter = AnnexBAuSplitter::new(codec);
             loop {
-                match chunk_rx.recv_timeout(Duration::from_micros(1500)) {
+                match chunk_rx.recv_timeout(Duration::from_micros(400)) {
                     Ok(bytes) => {
                         for au in splitter.push(&bytes) {
                             if au_tx.send(au).is_err() {

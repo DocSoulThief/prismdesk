@@ -52,6 +52,7 @@ struct VTDecompressionOutputCallbackRecord {
 extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
     static kCFAllocatorNull: CFAllocatorRef;
+    static kCFBooleanTrue: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
@@ -131,6 +132,8 @@ extern "C" {
 
 #[link(name = "VideoToolbox", kind = "framework")]
 extern "C" {
+    static kVTDecompressionPropertyKey_RealTime: CFTypeRef;
+
     fn VTDecompressionSessionCreate(
         allocator: CFAllocatorRef,
         video_format_description: CMFormatDescriptionRef,
@@ -138,6 +141,12 @@ extern "C" {
         destination_image_buffer_attributes: CFDictionaryRef,
         output_callback: *const VTDecompressionOutputCallbackRecord,
         decompression_session_out: *mut VTDecompressionSessionRef,
+    ) -> OSStatus;
+
+    fn VTSessionSetProperty(
+        session: VTDecompressionSessionRef,
+        property_key: CFTypeRef,
+        property_value: CFTypeRef,
     ) -> OSStatus;
 
     fn VTDecompressionSessionDecodeFrame(
@@ -432,9 +441,16 @@ impl VideoToolboxDecoder {
                 anyhow::bail!("VTDecompressionSessionCreate failed: {vt_status}");
             }
 
+            // Enable RealTime decoding so Apple Media Engine outputs frames immediately with zero buffering
+            let _ = VTSessionSetProperty(
+                session,
+                kVTDecompressionPropertyKey_RealTime,
+                kCFBooleanTrue,
+            );
+
             self.format_desc = fmt_desc;
             self.session = session;
-            info!(codec = ?self.codec, "Apple VideoToolbox native hardware decoder initialized");
+            info!(codec = ?self.codec, "Apple VideoToolbox native hardware decoder initialized (RealTime)");
         }
         Ok(())
     }

@@ -133,9 +133,9 @@ impl UiForm {
             password: args.password.clone(),
             force_relay: args.force_relay,
             codec,
-            bitrate_mbps: 30,
+            bitrate_mbps: 15,
             target_fps: 60,
-            cq: 14,
+            cq: 20,
             show_hud: true,
             relative_mouse: false,
             fullscreen: false,
@@ -607,7 +607,7 @@ impl PrismApp {
                         .show(ctx, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.heading(
-                                    egui::RichText::new("PrismDesk v0.2 · 4:4:4 原画远程控制")
+                                    egui::RichText::new("PrismDesk v0.2.3 · 4:4:4 原画超低延迟远程控制")
                                         .size(26.0)
                                         .color(egui::Color32::WHITE),
                                 );
@@ -1596,6 +1596,31 @@ fn install_cjk_fallback_font(ctx: &egui::Context) {
     }
 }
 
+#[cfg(windows)]
+fn acquire_windows_single_instance() -> Option<isize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const std::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn GetLastError() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Local\\PrismDeskUnifiedGuiMutex\0".encode_utf16().collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        if handle == 0 {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        Some(handle)
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1605,6 +1630,21 @@ fn main() -> Result<()> {
         .init();
 
     let args = CliArgs::parse();
+
+    // Prevent duplicate GUI + prism-host instances on Windows from fighting over UDP 19445
+    #[cfg(windows)]
+    let _single_instance_guard = if !args.auto_connect {
+        match acquire_windows_single_instance() {
+            Some(h) => Some(h),
+            None => {
+                info!("PrismDesk is already running; exiting duplicate instance");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
 
@@ -1615,9 +1655,17 @@ fn main() -> Result<()> {
         host_mgr.start(&host_cfg);
     }
 
+    let saved_devices = load_devices();
+    let mut form = UiForm::from_args(&args);
+    if args.direct.is_none() && args.id.is_empty() {
+        if let Some(first) = saved_devices.first() {
+            form.apply_saved(first);
+        }
+    }
+
     let mut app = PrismApp {
-        form: UiForm::from_args(&args),
-        saved_devices: load_devices(),
+        form,
+        saved_devices,
         host_cfg,
         host_mgr,
         args,
