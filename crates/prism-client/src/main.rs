@@ -1285,9 +1285,10 @@ impl PrismApp {
             #[cfg(windows)]
             self.host_mgr.install_windows_service(&self.host_cfg);
         }
+        // Avoid spinning 100% CPU while idle on host panel; only repaint on UI events or incoming frames!
         if self.host_mgr.running {
             if let Some(ref gpu) = self.gpu {
-                gpu.window.request_redraw();
+                gpu.egui_ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
         }
     }
@@ -1299,7 +1300,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.2 · 4:4:4 原画远程控制")
+            .with_title("PrismDesk v0.2.3 · 4:4:4 原画远程控制")
             .with_inner_size(LogicalSize::new(1280.0, 780.0));
         let window = Arc::new(
             event_loop
@@ -1338,14 +1339,8 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             .unwrap_or(caps.formats[0]);
 
         let size = window.inner_size();
-        // Prefer Mailbox on Windows/Linux and Fifo (VSync) on macOS to prevent runaway 60%+ idle GPU spin
-        let present_mode = if cfg!(target_os = "macos") {
-            wgpu::PresentMode::Fifo
-        } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
+        // Use Fifo (VSync) on all platforms so idle GUI never spins at 100% CPU on high-Hz monitors
+        let present_mode = wgpu::PresentMode::Fifo;
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1607,7 +1602,14 @@ fn acquire_windows_single_instance() -> Option<isize> {
         ) -> isize;
         fn GetLastError() -> u32;
     }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: isize) -> i32;
+    }
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
     let name: Vec<u16> = "Local\\PrismDeskUnifiedGuiMutex\0".encode_utf16().collect();
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
@@ -1615,7 +1617,21 @@ fn acquire_windows_single_instance() -> Option<isize> {
             return None;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            return None;
+            // Only exit if we actually found an existing visible window on the current desktop;
+            // if no window exists on this desktop, allow opening normally so the user is never locked out!
+            for title in [
+                "PrismDesk v0.2.3 · 4:4:4 原画远程控制\0",
+                "PrismDesk v0.2 · 4:4:4 原画远程控制\0",
+            ] {
+                let wtitle: Vec<u16> = title.encode_utf16().collect();
+                let hwnd = FindWindowW(std::ptr::null(), wtitle.as_ptr());
+                if hwnd != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return None;
+                }
+            }
+            return Some(handle);
         }
         Some(handle)
     }

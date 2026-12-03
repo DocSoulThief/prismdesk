@@ -131,6 +131,12 @@ pub fn install_elevated_service(
     }
 }
 
+/// Wake a powered-off physical monitor (e.g. after Windows idle display timeout).
+pub fn wake_monitor() {
+    #[cfg(windows)]
+    win_impl::set_monitor_power(false);
+}
+
 pub fn uninstall_elevated_service() -> Result<()> {
     #[cfg(windows)]
     {

@@ -419,6 +419,9 @@ async fn handle_client_session(
     let initial_fps = auth_req.preferred_config.target_fps.max(15).min(240);
 
     let capture_thread = std::thread::spawn(move || {
+        // Keep the host display awake and wake it up while a remote client is connected
+        // (per-thread execution state: automatically released when this session thread exits).
+        keep_display_awake_for_session();
         let mut capturer = capturer;
         let mut encoder = encoder;
         let mut target_fps = initial_fps;
@@ -687,3 +690,22 @@ fn host_machine_name() -> String {
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "Windows-Host".to_string())
 }
+
+/// Prevent Windows idle display-off / sleep during a remote session and wake a dark monitor.
+#[cfg(windows)]
+fn keep_display_awake_for_session() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    }
+    display::wake_monitor();
+}
+
+#[cfg(not(windows))]
+fn keep_display_awake_for_session() {}
