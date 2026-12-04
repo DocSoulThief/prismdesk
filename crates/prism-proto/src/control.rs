@@ -130,6 +130,12 @@ pub enum ControlMessage {
     ClipboardText {
         text: String,
     },
+    /// Bidirectional clipboard RGBA screenshot synchronization (Zstd-compressed).
+    ClipboardImage {
+        width: u32,
+        height: u32,
+        zstd_rgba: Vec<u8>,
+    },
     /// Switch active captured monitor index on the host.
     SwitchMonitor {
         monitor_index: u32,

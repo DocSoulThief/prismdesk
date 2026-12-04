@@ -24,6 +24,7 @@ pub struct UiActions {
     pub refresh_ips: bool,
     pub save_host_cfg: bool,
     pub switch_monitor: Option<u32>,
+    pub fit_client_res: bool,
     pub set_res: Option<(u32, u32, u32)>,
     pub set_privacy: Option<bool>,
     pub set_muted: Option<bool>,
@@ -260,6 +261,10 @@ fn render_floating_hud(
                                     }
                                     ui.separator();
                                 }
+                                if ui.button("✨ 适配本机屏幕比例（无黑边铺满）").clicked() {
+                                    act.fit_client_res = true;
+                                    ui.close_menu();
+                                }
                                 if ui.button("还原主机原分辨率").clicked() {
                                     act.set_res = Some((0, 0, 0));
                                     ui.close_menu();
@@ -290,6 +295,18 @@ fn render_floating_hud(
                                 }
                                 if ui.button("任务管理器 (Ctrl+Shift+Esc)").clicked() {
                                     act.combo = Some(3);
+                                    ui.close_menu();
+                                }
+                                if ui.button("多任务视图 (Win + Tab)").clicked() {
+                                    act.combo = Some(4);
+                                    ui.close_menu();
+                                }
+                                if ui.button("系统截屏 (Win + Shift + S)").clicked() {
+                                    act.combo = Some(5);
+                                    ui.close_menu();
+                                }
+                                if ui.button("锁定主机 (Win + L)").clicked() {
+                                    act.combo = Some(6);
                                     ui.close_menu();
                                 }
                                 ui.separator();
@@ -383,7 +400,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
                 );
                 theme::pill_badge(
                     ui,
-                    "v0.4",
+                    "v0.5",
                     theme::ACCENT_EMERALD,
                     theme::ACCENT_EMERALD_BG,
                 );
@@ -1133,6 +1150,7 @@ fn render_settings_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut Ui
 
         ui.checkbox(&mut st.form.swap_cmd_ctrl, "Mac 键位适配 (⌘ Command ↔ Ctrl)");
         ui.checkbox(&mut st.form.auto_reconnect, "网络抖动断线后自动无感重连（最多 5 次）");
+        ui.checkbox(&mut st.form.auto_fit_resolution, "连接时自动适配本机屏幕分辨率（断开自动还原）");
     });
 
     if cfg!(windows) {

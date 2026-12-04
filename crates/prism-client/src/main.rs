@@ -8,6 +8,7 @@ mod keymap;
 mod network;
 mod renderer;
 mod theme;
+mod tray;
 mod ui;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
@@ -78,11 +79,17 @@ struct CliArgs {
     /// Automatically connect on startup
     #[arg(long, default_value_t = false)]
     auto_connect: bool,
+
+    /// Start silently minimized to the Windows system tray (great for Startup autolaunch)
+    #[arg(long, default_value_t = false)]
+    minimized: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     WakeRepaint,
+    TrayShow,
+    TrayExit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +124,7 @@ struct UiForm {
     swap_cmd_ctrl: bool,
     privacy_screen: bool,
     auto_reconnect: bool,
+    auto_fit_resolution: bool,
     selected_monitor: u32,
     error_banner: Option<String>,
 }
@@ -160,6 +168,7 @@ impl UiForm {
             swap_cmd_ctrl: cfg!(target_os = "macos"),
             privacy_screen: false,
             auto_reconnect: true,
+            auto_fit_resolution: false,
             selected_monitor: 0,
             error_banner: None,
         }
@@ -252,6 +261,9 @@ struct PrismApp {
     user_disconnected: bool,
     reconnect_attempts: u8,
     last_reconnect_try: Option<Instant>,
+    auto_fit_applied: bool,
+    scroll_accum_x: f32,
+    scroll_accum_y: f32,
 }
 
 impl PrismApp {
@@ -354,6 +366,10 @@ impl PrismApp {
 
     fn toggle_fullscreen(&mut self) {
         self.form.fullscreen = !self.form.fullscreen;
+        if self.form.fullscreen {
+            // Auto-collapse HUD into minimal top pill when entering fullscreen (UU Remote style!)
+            self.form.show_hud = false;
+        }
         if let Some(ref gpu) = self.gpu {
             if self.form.fullscreen {
                 gpu.window
@@ -362,6 +378,36 @@ impl PrismApp {
                 gpu.window.set_fullscreen(None);
             }
         }
+    }
+
+    fn request_fit_client_resolution(&self) {
+        let Some(ref gpu) = self.gpu else {
+            return;
+        };
+        let Some(mon) = gpu.window.current_monitor() else {
+            return;
+        };
+        let phys = mon.size();
+        let aspect = (phys.width as f32) / (phys.height.max(1) as f32);
+        // Pick crisp standard resolution matching client's display aspect ratio (16:10 Mac Retina vs 16:9)
+        let (w, h) = if (aspect - 1.6).abs() < 0.08 {
+            if phys.width >= 2400 {
+                (2560, 1600)
+            } else {
+                (1920, 1200)
+            }
+        } else if phys.width >= 2400 {
+            (2560, 1440)
+        } else {
+            (1920, 1080)
+        };
+        self.shared.send_control(ControlMessage::SetDisplayMode {
+            width: w,
+            height: h,
+            refresh_hz: self.form.target_fps as u32,
+        });
+        self.shared
+            .set_toast(format!("已请求主机适配本机分辨率 ({w}×{h})"));
     }
 
     fn send_combo(&self, keys: &[(u16, bool)]) {
@@ -424,11 +470,18 @@ impl PrismApp {
 
         self.host_mgr.refresh_status();
 
-        // Track connection drops for automatic reconnect
+        // Track connection drops for automatic reconnect & optional auto-fit resolution
+        let mut auto_fit_now = false;
         if matches!(conn_state, ConnectionState::Connected { .. }) {
             self.was_connected = true;
             self.reconnect_attempts = 0;
             self.last_reconnect_try = None;
+            if self.form.auto_fit_resolution && !self.auto_fit_applied {
+                self.auto_fit_applied = true;
+                auto_fit_now = true;
+            }
+        } else {
+            self.auto_fit_applied = false;
         }
         let mut auto_reconnect_now = false;
         let reconnecting_attempt = if self.was_connected
@@ -607,6 +660,9 @@ impl PrismApp {
             self.shared
                 .send_control(ControlMessage::SwitchMonitor { monitor_index: mon });
         }
+        if act.fit_client_res || auto_fit_now {
+            self.request_fit_client_resolution();
+        }
         if let Some((w, h, hz)) = act.set_res {
             self.shared.send_control(ControlMessage::SetDisplayMode {
                 width: w,
@@ -623,12 +679,18 @@ impl PrismApp {
         }
         if let Some(combo) = act.combo {
             match combo {
-                // Win + D
+                // Win + D (Show Desktop)
                 1 => self.send_combo(&[(0x5B, true), (0x20, false)]),
                 // Alt + Tab
                 2 => self.send_combo(&[(0x38, false), (0x0F, false)]),
-                // Ctrl + Shift + Esc
+                // Ctrl + Shift + Esc (Task Manager)
                 3 => self.send_combo(&[(0x1D, false), (0x2A, false), (0x01, false)]),
+                // Win + Tab (Task View)
+                4 => self.send_combo(&[(0x5B, true), (0x0F, false)]),
+                // Win + Shift + S (Snipping Tool)
+                5 => self.send_combo(&[(0x5B, true), (0x2A, false), (0x1F, false)]),
+                // Win + L (Lock Screen)
+                6 => self.send_combo(&[(0x5B, true), (0x26, false)]),
                 _ => {}
             }
         }
@@ -667,8 +729,9 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.4.0 · 4:4:4 原画远程控制")
-            .with_inner_size(LogicalSize::new(1240.0, 760.0));
+            .with_title("PrismDesk v0.5.0 · 4:4:4 原画远程控制")
+            .with_inner_size(LogicalSize::new(1240.0, 760.0))
+            .with_visible(!self.args.minimized);
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -762,9 +825,26 @@ impl ApplicationHandler<UserEvent> for PrismApp {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
-        if let Some(ref gpu) = self.gpu {
-            gpu.window.request_redraw();
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::WakeRepaint => {
+                if let Some(ref gpu) = self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+            UserEvent::TrayShow => {
+                if let Some(ref gpu) = self.gpu {
+                    gpu.window.set_visible(true);
+                    gpu.window.set_minimized(false);
+                    gpu.window.focus_window();
+                    gpu.window.request_redraw();
+                }
+            }
+            UserEvent::TrayExit => {
+                self.shared.disconnect();
+                self.host_mgr.stop();
+                event_loop.exit();
+            }
         }
     }
 
@@ -804,6 +884,14 @@ impl ApplicationHandler<UserEvent> for PrismApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                // On Windows, when host service is running, hide cleanly to system tray instead of killing remote access!
+                #[cfg(windows)]
+                if self.host_mgr.running && !self.is_connected() {
+                    if let Some(ref gpu) = self.gpu {
+                        gpu.window.set_visible(false);
+                        return;
+                    }
+                }
                 self.shared.disconnect();
                 self.host_mgr.stop();
                 event_loop.exit();
@@ -905,13 +993,36 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.is_connected() && !egui_consumed {
-                    let (dx, dy) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (x, y),
-                        MouseScrollDelta::PixelDelta(p) => {
-                            ((p.x / 30.0) as f32, (p.y / 30.0) as f32)
+                    match delta {
+                        MouseScrollDelta::LineDelta(x, y) => {
+                            self.shared.send_input(InputEvent::MouseWheel { dx: x, dy: y });
                         }
-                    };
-                    self.shared.send_input(InputEvent::MouseWheel { dx, dy });
+                        MouseScrollDelta::PixelDelta(p) => {
+                            // Accumulate sub-tick Mac trackpad deltas for buttery-smooth two-finger scrolling
+                            self.scroll_accum_x += (p.x / 16.0) as f32;
+                            self.scroll_accum_y += (p.y / 16.0) as f32;
+                            let send_x = if self.scroll_accum_x.abs() >= 0.15 {
+                                let v = self.scroll_accum_x;
+                                self.scroll_accum_x = 0.0;
+                                v
+                            } else {
+                                0.0
+                            };
+                            let send_y = if self.scroll_accum_y.abs() >= 0.15 {
+                                let v = self.scroll_accum_y;
+                                self.scroll_accum_y = 0.0;
+                                v
+                            } else {
+                                0.0
+                            };
+                            if send_x != 0.0 || send_y != 0.0 {
+                                self.shared.send_input(InputEvent::MouseWheel {
+                                    dx: send_x,
+                                    dy: send_y,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -994,6 +1105,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
         fn SetForegroundWindow(h_wnd: isize) -> i32;
     }
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     let name: Vec<u16> = "Local\\PrismDeskUnifiedGuiMutex\0".encode_utf16().collect();
     unsafe {
@@ -1002,9 +1114,9 @@ fn acquire_windows_single_instance() -> Option<isize> {
             return None;
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Only exit if we actually found an existing visible window on the current desktop;
-            // if no window exists on this desktop, allow opening normally so the user is never locked out!
+            // Restore existing window (even if hidden in Windows system tray!)
             for title in [
+                "PrismDesk v0.5.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.4.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.3.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.2.3 · 4:4:4 原画远程控制\0",
@@ -1013,6 +1125,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
                 let wtitle: Vec<u16> = title.encode_utf16().collect();
                 let hwnd = FindWindowW(std::ptr::null(), wtitle.as_ptr());
                 if hwnd != 0 {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = SetForegroundWindow(hwnd);
                     return None;
@@ -1106,6 +1219,20 @@ fn main() -> Result<()> {
         NavTab::Devices
     };
 
+    #[cfg(windows)]
+    {
+        let p_show = proxy.clone();
+        let p_exit = proxy.clone();
+        tray::spawn_windows_tray(
+            move || {
+                let _ = p_show.send_event(UserEvent::TrayShow);
+            },
+            move || {
+                let _ = p_exit.send_event(UserEvent::TrayExit);
+            },
+        );
+    }
+
     let mut app = PrismApp {
         form,
         active_tab,
@@ -1127,6 +1254,9 @@ fn main() -> Result<()> {
         user_disconnected: false,
         reconnect_attempts: 0,
         last_reconnect_try: None,
+        auto_fit_applied: false,
+        scroll_accum_x: 0.0,
+        scroll_accum_y: 0.0,
     };
     event_loop.run_app(&mut app)?;
     Ok(())

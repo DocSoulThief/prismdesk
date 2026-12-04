@@ -13,8 +13,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// Maximum reliable control frame size (4 MB).
-const MAX_CONTROL_FRAME: usize = 4 * 1024 * 1024;
+/// Maximum reliable control frame size (16 MB, supports full-res Zstd clipboard screenshots).
+const MAX_CONTROL_FRAME: usize = 16 * 1024 * 1024;
 /// Maximum video uni-stream frame size (32 MB, plenty for 8K lossless keyframes).
 const MAX_VIDEO_FRAME: usize = 32 * 1024 * 1024;
 /// Maximum audio uni-stream frame size (512 KB).

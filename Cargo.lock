@@ -2339,7 +2339,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "prism-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2362,11 +2362,12 @@ dependencies = [
  "tracing-subscriber",
  "wgpu",
  "winit",
+ "zstd",
 ]
 
 [[package]]
 name = "prism-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2381,11 +2382,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows 0.58.0",
+ "zstd",
 ]
 
 [[package]]
 name = "prism-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2403,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "prism-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2414,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "prism-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",

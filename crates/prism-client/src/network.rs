@@ -282,11 +282,13 @@ async fn run_session(
     let audio_player = Arc::new(AudioPlayer::new());
     audio_player.set_muted(shared.audio_muted.load(Ordering::Relaxed));
 
-    // Bidirectional clipboard sync watcher (Client -> Host)
+    // Bidirectional clipboard sync watcher (Client -> Host: Text + Screenshots)
     let session_alive = Arc::new(AtomicBool::new(true));
     let last_clipboard = Arc::new(Mutex::new(String::new()));
+    let last_clip_img_hash = Arc::new(Mutex::new(0u64));
     let clip_alive = session_alive.clone();
     let clip_last = last_clipboard.clone();
+    let clip_img_last = last_clip_img_hash.clone();
     let clip_ctrl = ctrl_tx.clone();
     std::thread::spawn(move || {
         let Ok(mut cb) = arboard::Clipboard::new() else {
@@ -294,6 +296,9 @@ async fn run_session(
         };
         if let Ok(cur) = cb.get_text() {
             *clip_last.lock() = cur;
+        }
+        if let Ok(img) = cb.get_image() {
+            *clip_img_last.lock() = fnv1a_bytes(&img.bytes);
         }
         while clip_alive.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(450));
@@ -303,6 +308,26 @@ async fn run_session(
                     if *guard != text {
                         *guard = text.clone();
                         let _ = clip_ctrl.send(ControlMessage::ClipboardText { text });
+                        continue;
+                    }
+                }
+            }
+            if let Ok(img) = cb.get_image() {
+                let raw = img.bytes.as_ref();
+                if !raw.is_empty() && raw.len() <= 24 * 1024 * 1024 {
+                    let h = fnv1a_bytes(raw);
+                    let mut guard = clip_img_last.lock();
+                    if *guard != h {
+                        *guard = h;
+                        if let Ok(zstd_rgba) = zstd::bulk::compress(raw, 1) {
+                            if zstd_rgba.len() <= 14 * 1024 * 1024 {
+                                let _ = clip_ctrl.send(ControlMessage::ClipboardImage {
+                                    width: img.width as u32,
+                                    height: img.height as u32,
+                                    zstd_rgba,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -455,6 +480,27 @@ async fn run_session(
                             let _ = cb.set_text(text);
                         }
                     }
+                    Ok(ControlMessage::ClipboardImage {
+                        width,
+                        height,
+                        zstd_rgba,
+                    }) => {
+                        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+                        if expected > 0 && expected <= 24 * 1024 * 1024 {
+                            if let Ok(rgba) = zstd::bulk::decompress(&zstd_rgba, expected) {
+                                *last_clip_img_hash.lock() = fnv1a_bytes(&rgba);
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_image(arboard::ImageData {
+                                        width: width as usize,
+                                        height: height as usize,
+                                        bytes: std::borrow::Cow::Owned(rgba),
+                                    });
+                                }
+                                shared.set_toast(format!("已同步主机截图 ({width}×{height})"));
+                                wake_ui();
+                            }
+                        }
+                    }
                     Ok(ControlMessage::FileReceived { file_name, size_bytes, .. }) => {
                         let mb = size_bytes as f64 / (1024.0 * 1024.0);
                         shared.set_toast(format!(
@@ -495,4 +541,17 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
+}
+
+fn fnv1a_bytes(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    // Sample every 16 bytes for ultra-fast <0.1ms hashing of multi-megabyte screenshots
+    let step = if data.len() > 65536 { 16 } else { 1 };
+    let mut i = 0;
+    while i < data.len() {
+        h ^= data[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += step;
+    }
+    h ^ (data.len() as u64)
 }

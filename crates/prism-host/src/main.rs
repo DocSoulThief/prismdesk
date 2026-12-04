@@ -388,6 +388,7 @@ async fn handle_client_session(
     let pending_monitor: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
     let keyframe_requested = Arc::new(AtomicBool::new(false));
     let last_clipboard: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let last_clip_img_hash: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
 
     // === Task A: WASAPI Studio Lossless Audio Capture & Sender ===
     let (audio_tx, mut audio_rx) = mpsc::channel(8);
@@ -401,16 +402,20 @@ async fn handle_client_session(
         }
     });
 
-    // === Task B: Host Clipboard Watcher (Windows -> Client) ===
+    // === Task B: Host Clipboard Watcher (Windows -> Client: Text + Screenshots) ===
     let clip_running = running.clone();
     let clip_ctrl_tx = ctrl_tx.clone();
     let clip_last = last_clipboard.clone();
+    let clip_img_last = last_clip_img_hash.clone();
     let clip_thread = std::thread::spawn(move || {
         let Ok(mut cb) = arboard::Clipboard::new() else {
             return;
         };
         if let Ok(cur) = cb.get_text() {
             *clip_last.lock() = cur;
+        }
+        if let Ok(img) = cb.get_image() {
+            *clip_img_last.lock() = fnv1a_bytes(&img.bytes);
         }
         while clip_running.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(450));
@@ -420,6 +425,26 @@ async fn handle_client_session(
                     if *guard != text {
                         *guard = text.clone();
                         let _ = clip_ctrl_tx.send(ControlMessage::ClipboardText { text });
+                        continue;
+                    }
+                }
+            }
+            if let Ok(img) = cb.get_image() {
+                let raw = img.bytes.as_ref();
+                if !raw.is_empty() && raw.len() <= 24 * 1024 * 1024 {
+                    let h = fnv1a_bytes(raw);
+                    let mut guard = clip_img_last.lock();
+                    if *guard != h {
+                        *guard = h;
+                        if let Ok(zstd_rgba) = zstd::bulk::compress(raw, 1) {
+                            if zstd_rgba.len() <= 14 * 1024 * 1024 {
+                                let _ = clip_ctrl_tx.send(ControlMessage::ClipboardImage {
+                                    width: img.width as u32,
+                                    height: img.height as u32,
+                                    zstd_rgba,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -766,6 +791,27 @@ async fn handle_client_session(
                     }
                 }
             }
+            ControlMessage::ClipboardImage {
+                width,
+                height,
+                zstd_rgba,
+            } => {
+                if !view_only {
+                    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+                    if expected > 0 && expected <= 24 * 1024 * 1024 {
+                        if let Ok(rgba) = zstd::bulk::decompress(&zstd_rgba, expected) {
+                            *last_clip_img_hash.lock() = fnv1a_bytes(&rgba);
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_image(arboard::ImageData {
+                                    width: width as usize,
+                                    height: height as usize,
+                                    bytes: std::borrow::Cow::Owned(rgba),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             ControlMessage::SwitchMonitor { monitor_index } => {
                 active_monitor = monitor_index;
                 *pending_monitor.lock() = Some(monitor_index);
@@ -875,3 +921,15 @@ fn keep_display_awake_for_session() {
 
 #[cfg(not(windows))]
 fn keep_display_awake_for_session() {}
+
+fn fnv1a_bytes(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let step = if data.len() > 65536 { 16 } else { 1 };
+    let mut i = 0;
+    while i < data.len() {
+        h ^= data[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += step;
+    }
+    h ^ (data.len() as u64)
+}

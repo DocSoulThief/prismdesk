@@ -30,3 +30,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu = "22"
 winit = "0.30"
+zstd.workspace = true
