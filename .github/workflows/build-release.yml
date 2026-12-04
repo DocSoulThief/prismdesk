@@ -8,7 +8,7 @@ on:
 jobs:
   build-macos-universal:
     name: macOS Universal (Apple Silicon + Intel) PrismDesk.app
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
