@@ -823,7 +823,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
         )
         .ok();
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.8.1 · 4:4:4 原画远程控制")
+            .with_title("PrismDesk v0.8.2 · 4:4:4 原画远程控制")
             .with_window_icon(win_icon)
             .with_inner_size(LogicalSize::new(1240.0, 760.0))
             .with_visible(!self.args.minimized);
@@ -1211,6 +1211,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Restore existing window (even if hidden in Windows system tray!)
             for title in [
+                "PrismDesk v0.8.2 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.8.1 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.8.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.7.0 · 4:4:4 原画远程控制\0",
@@ -1237,6 +1238,20 @@ fn acquire_windows_single_instance() -> Option<isize> {
 }
 
 fn main() -> Result<()> {
+    // On macOS, run the host service inside the EXACT same `PrismDesk` executable (`--host-daemon`)
+    // so macOS TCC Screen Recording & Accessibility permissions granted to `PrismDesk.app`
+    // apply 100% identically to ScreenCaptureKit and CGEventPost (single ad-hoc CDHash!).
+    #[cfg(target_os = "macos")]
+    {
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if raw_args.get(1).and_then(|s| s.to_str()) == Some("--host-daemon") {
+            let mut host_args = Vec::with_capacity(raw_args.len().saturating_sub(1));
+            host_args.push(std::ffi::OsString::from("prism-host"));
+            host_args.extend_from_slice(&raw_args[2..]);
+            return prism_host::run_cli_from(host_args);
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -1265,7 +1280,7 @@ fn main() -> Result<()> {
 
     let host_cfg = HostUiConfig::load_or_create();
     let mut host_mgr = HostServiceManager::new();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if host_cfg.auto_start_host && !args.auto_connect {
         host_mgr.start(&host_cfg);
     }

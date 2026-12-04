@@ -43,13 +43,7 @@ impl ScreenCapturer {
         }
         #[cfg(target_os = "macos")]
         {
-            match mac_impl::MacSckCapturer::new(monitor_index) {
-                Ok(c) => Ok(Self::MacSck(c)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "macOS ScreenCaptureKit unavailable (grant Screen Recording permission in System Settings); falling back to test pattern");
-                    Ok(Self::TestPattern(TestPatternCapturer::new(1920, 1080)))
-                }
-            }
+            Ok(Self::MacSck(mac_impl::MacSckCapturer::new(monitor_index)?))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {

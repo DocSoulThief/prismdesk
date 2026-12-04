@@ -135,9 +135,20 @@ impl HostServiceManager {
         self.refresh_network_addrs();
         self.logs.lock().clear();
 
-        let Some(host_exe) = find_sibling_exe("prism-host") else {
-            self.status_text = "未找到 prism-host 可执行文件".into();
-            return;
+        let (host_exe, prepend_daemon_flag) = if cfg!(target_os = "macos") {
+            match std::env::current_exe() {
+                Ok(exe) => (exe, true),
+                Err(_) => {
+                    self.status_text = "未找到 PrismDesk 可执行文件".into();
+                    return;
+                }
+            }
+        } else {
+            let Some(exe) = find_sibling_exe("prism-host") else {
+                self.status_text = "未找到 prism-host 可执行文件".into();
+                return;
+            };
+            (exe, false)
         };
 
         let effective_server = if cfg.run_local_server {
@@ -172,6 +183,9 @@ impl HostServiceManager {
         };
 
         let mut cmd = Command::new(&host_exe);
+        if prepend_daemon_flag {
+            cmd.arg("--host-daemon");
+        }
         cmd.args([
             "--bind",
             &format!("[::]:{}", cfg.bind_port),

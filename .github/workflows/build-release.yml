@@ -16,8 +16,8 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Build Universal PrismDesk.app
         run: |
-          cargo build --release -p prism-client -p prism-host --target aarch64-apple-darwin
-          cargo build --release -p prism-client -p prism-host --target x86_64-apple-darwin
+          cargo build --release -p prism-client --target aarch64-apple-darwin
+          cargo build --release -p prism-client --target x86_64-apple-darwin
 
           APP_DIR="dist/PrismDesk.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -25,11 +25,7 @@ jobs:
             target/aarch64-apple-darwin/release/PrismDesk \
             target/x86_64-apple-darwin/release/PrismDesk \
             -output "$APP_DIR/Contents/MacOS/PrismDesk"
-          lipo -create \
-            target/aarch64-apple-darwin/release/prism-host \
-            target/x86_64-apple-darwin/release/prism-host \
-            -output "$APP_DIR/Contents/MacOS/prism-host"
-          chmod +x "$APP_DIR/Contents/MacOS/PrismDesk" "$APP_DIR/Contents/MacOS/prism-host"
+          chmod +x "$APP_DIR/Contents/MacOS/PrismDesk"
 
           # Generate crisp Retina PrismDesk.icns from assets/prismdesk.png
           ICONSET="dist/PrismDesk.iconset"
@@ -58,9 +54,9 @@ jobs:
               <key>CFBundleIdentifier</key>
               <string>com.prismdesk.client</string>
               <key>CFBundleVersion</key>
-              <string>0.8.1</string>
+              <string>0.8.2</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.8.1</string>
+              <string>0.8.2</string>
               <key>CFBundleExecutable</key>
               <string>PrismDesk</string>
               <key>CFBundleIconFile</key>
