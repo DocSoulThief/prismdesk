@@ -4,6 +4,7 @@ mod audio;
 mod decoder;
 mod devices;
 mod host_mgr;
+mod icons;
 mod keymap;
 mod network;
 mod renderer;
@@ -729,7 +730,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.5.0 · 4:4:4 原画远程控制")
+            .with_title("PrismDesk v0.6.0 · 4:4:4 原画远程控制")
             .with_inner_size(LogicalSize::new(1240.0, 760.0))
             .with_visible(!self.args.minimized);
         let window = Arc::new(
@@ -1116,6 +1117,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Restore existing window (even if hidden in Windows system tray!)
             for title in [
+                "PrismDesk v0.6.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.5.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.4.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.3.0 · 4:4:4 原画远程控制\0",
