@@ -129,13 +129,22 @@ void* prism_sck_start(
             __block SCShareableContent* foundContent = nil;
             __block NSError* contentErr = nil;
 
-            [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* content, NSError* error) {
-                foundContent = content;
-                contentErr = error;
-                dispatch_semaphore_signal(sem);
-            }];
+            void (^fetchBlock)(void) = ^{
+                [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                                           onScreenWindowsOnly:YES
+                                                             completionHandler:^(SCShareableContent* content, NSError* error) {
+                    foundContent = content;
+                    contentErr = error;
+                    dispatch_semaphore_signal(sem);
+                }];
+            };
+            if ([NSThread isMainThread]) {
+                fetchBlock();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), fetchBlock);
+            }
 
-            dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC));
+            dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC));
             long waitRes = dispatch_semaphore_wait(sem, timeout);
             if (waitRes != 0 || contentErr != nil || !foundContent || foundContent.displays.count == 0) {
                 if (err_buf && err_cap > 0) {
