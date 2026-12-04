@@ -18,8 +18,8 @@ use keymap::keycode_to_scancode;
 use network::{start_session, ConnectParams, ConnectionState, SharedSessionState};
 use prism_net::ConnectTarget;
 use prism_proto::{
-    format_peer_id, parse_peer_id, ControlMessage, InputEvent, MouseButton, StreamConfig,
-    VideoCodec,
+    format_peer_id, parse_peer_id, ControlMessage, CursorShapeKind, InputEvent, MouseButton,
+    StreamConfig, VideoCodec,
 };
 use renderer::{VideoRenderer, VideoViewport};
 use std::net::SocketAddr;
@@ -35,7 +35,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Window, WindowId};
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -429,8 +429,29 @@ impl PrismApp {
                                         "{:.1} Mbps",
                                         stats.bitrate_kbps as f32 / 1000.0
                                     ));
-                                    ui.label(format!("RTT {:.1}ms", stats.rtt_ms));
+                                    ui.label(format!(
+                                        "RTT {:.1}ms · 编码 {:.1}ms",
+                                        stats.rtt_ms, stats.encode_ms
+                                    ));
                                     ui.separator();
+
+                                    egui::ComboBox::from_id_salt("hud_fps")
+                                        .width(72.0)
+                                        .selected_text(format!("{} FPS", self.form.target_fps))
+                                        .show_ui(ui, |ui| {
+                                            for fps in [30u16, 60, 120, 144] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.form.target_fps,
+                                                        fps,
+                                                        format!("{fps} FPS"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    action_apply_stream = true;
+                                                }
+                                            }
+                                        });
 
                                     egui::ComboBox::from_id_salt("hud_codec")
                                         .selected_text(active_codec.display_name())
@@ -607,7 +628,7 @@ impl PrismApp {
                         .show(ctx, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.heading(
-                                    egui::RichText::new("PrismDesk v0.2.3 · 4:4:4 原画超低延迟远程控制")
+                                    egui::RichText::new("PrismDesk v0.3.0 · 零拷贝高刷 4:4:4 远程控制")
                                         .size(26.0)
                                         .color(egui::Color32::WHITE),
                                 );
@@ -1157,6 +1178,22 @@ impl PrismApp {
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
 
+        // Apply 0ms local hardware cursor synchronized from host when over the remote desktop
+        if matches!(conn_state, ConnectionState::Connected { .. })
+            && !self.form.relative_mouse
+            && !gpu.egui_ctx.is_pointer_over_area()
+        {
+            let shape = *self.shared.cursor_shape.lock();
+            if shape == CursorShapeKind::Hidden {
+                gpu.window.set_cursor_visible(false);
+            } else {
+                gpu.window.set_cursor_visible(true);
+                gpu.window.set_cursor(map_cursor_icon(shape));
+            }
+        } else if !self.form.relative_mouse {
+            gpu.window.set_cursor_visible(true);
+        }
+
         let tris = gpu
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
@@ -1300,7 +1337,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.2.3 · 4:4:4 原画远程控制")
+            .with_title("PrismDesk v0.3.0 · 4:4:4 原画远程控制")
             .with_inner_size(LogicalSize::new(1280.0, 780.0));
         let window = Arc::new(
             event_loop
@@ -1554,6 +1591,23 @@ impl ApplicationHandler<UserEvent> for PrismApp {
     }
 }
 
+fn map_cursor_icon(shape: CursorShapeKind) -> CursorIcon {
+    match shape {
+        CursorShapeKind::Default | CursorShapeKind::Hidden => CursorIcon::Default,
+        CursorShapeKind::Pointer => CursorIcon::Pointer,
+        CursorShapeKind::Text => CursorIcon::Text,
+        CursorShapeKind::Crosshair => CursorIcon::Crosshair,
+        CursorShapeKind::Move => CursorIcon::Move,
+        CursorShapeKind::ResizeNs => CursorIcon::NsResize,
+        CursorShapeKind::ResizeEw => CursorIcon::EwResize,
+        CursorShapeKind::ResizeNesw => CursorIcon::NeswResize,
+        CursorShapeKind::ResizeNwse => CursorIcon::NwseResize,
+        CursorShapeKind::Wait => CursorIcon::Wait,
+        CursorShapeKind::Progress => CursorIcon::Progress,
+        CursorShapeKind::NotAllowed => CursorIcon::NotAllowed,
+    }
+}
+
 fn install_cjk_fallback_font(ctx: &egui::Context) {
     let candidates: &[&str] = &[
         r"C:\Windows\Fonts\msyh.ttc",
@@ -1620,6 +1674,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
             // Only exit if we actually found an existing visible window on the current desktop;
             // if no window exists on this desktop, allow opening normally so the user is never locked out!
             for title in [
+                "PrismDesk v0.3.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.2.3 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.2 · 4:4:4 原画远程控制\0",
             ] {

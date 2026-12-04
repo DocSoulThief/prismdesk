@@ -50,9 +50,9 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.prismdesk.client</string>
     <key>CFBundleVersion</key>
-    <string>0.2.3</string>
+    <string>0.3.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.3</string>
+    <string>0.3.0</string>
     <key>CFBundleExecutable</key>
     <string>PrismDesk</string>
     <key>CFBundlePackageType</key>

@@ -7,8 +7,8 @@ use prism_net::{
     write_control, ConnectTarget, UniStreamItem,
 };
 use prism_proto::{
-    hash_password, AuthRequest, ControlMessage, EncodedFrame, FrameReassembler, InputEvent,
-    MonitorInfo, ReassembleResult, StreamConfig, TransportMode, VideoCodec,
+    hash_password, AuthRequest, ControlMessage, CursorShapeKind, EncodedFrame, FrameReassembler,
+    InputEvent, MonitorInfo, ReassembleResult, StreamConfig, TransportMode, VideoCodec,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,7 @@ pub struct SharedSessionState {
     pub file_tx: Mutex<Option<mpsc::UnboundedSender<PathBuf>>>,
     pub disconnect_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub audio_muted: Arc<AtomicBool>,
+    pub cursor_shape: Mutex<CursorShapeKind>,
     pub toast: Mutex<Option<(String, Instant)>>,
 }
 
@@ -67,6 +68,7 @@ impl SharedSessionState {
             file_tx: Mutex::new(None),
             disconnect_tx: Mutex::new(None),
             audio_muted: Arc::new(AtomicBool::new(false)),
+            cursor_shape: Mutex::new(CursorShapeKind::Default),
             toast: Mutex::new(None),
         })
     }
@@ -458,6 +460,10 @@ async fn run_session(
                         shared.set_toast(format!(
                             "已发送到主机桌面: {file_name} ({mb:.2} MB)"
                         ));
+                        wake_ui();
+                    }
+                    Ok(ControlMessage::CursorShape { shape }) => {
+                        *shared.cursor_shape.lock() = shape;
                         wake_ui();
                     }
                     Ok(_) => {}

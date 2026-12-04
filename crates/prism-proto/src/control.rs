@@ -65,6 +65,25 @@ pub enum MouseButton {
     Forward,
 }
 
+/// Standard OS cursor shapes synchronized from host to client for 0ms local hardware cursor rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CursorShapeKind {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Crosshair,
+    Move,
+    ResizeNs,
+    ResizeEw,
+    ResizeNesw,
+    ResizeNwse,
+    Wait,
+    Progress,
+    NotAllowed,
+    Hidden,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     /// Hardware Set-1 scan code (cross-platform physical key mapping).
@@ -134,6 +153,10 @@ pub enum ControlMessage {
         file_name: String,
         saved_path: String,
         size_bytes: u64,
+    },
+    /// Host cursor shape change for 0ms local hardware cursor rendering on the client.
+    CursorShape {
+        shape: CursorShapeKind,
     },
 }
 

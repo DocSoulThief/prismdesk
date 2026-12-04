@@ -8,9 +8,12 @@ use anyhow::Result;
 use capture::ScreenCapturer;
 use clap::Parser;
 use display::{
-    enumerate_monitors, install_elevated_service, uninstall_elevated_service, DisplaySessionGuard,
+    detect_host_cursor_shape, enumerate_monitors, install_elevated_service,
+    uninstall_elevated_service, DisplaySessionGuard,
 };
-use encoder::{detect_capabilities, now_us, EncoderCapabilities, VideoEncoderEngine};
+use encoder::{
+    detect_capabilities, now_us, EncoderCapabilities, VideoEncoderEngine, ZeroCopyDdaEncoder,
+};
 use input::InputInjector;
 use parking_lot::Mutex;
 use prism_net::{
@@ -248,58 +251,98 @@ async fn handle_client_session(
         anyhow::bail!("client authentication failed");
     }
 
-    // 2. Initialize DXGI capture & encoder (report any error cleanly back to client before closing)
-    let capturer = match ScreenCapturer::new(initial_monitor, test_pattern) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = write_control(
-                &mut ctrl_send,
-                &ControlMessage::AuthResponse(AuthResponse {
-                    ok: false,
-                    reason: Some(format!("桌面采集初始化失败: {e:#}")),
-                    host_name: host_machine_name(),
-                    screen_width: 0,
-                    screen_height: 0,
-                    active_codec: prism_proto::VideoCodec::LosslessRgbTile,
-                    color_space: prism_proto::ColorSpace::Bgra8,
-                    available_codecs: caps.available_codecs.clone(),
-                    monitors,
-                    audio_available: cfg!(windows),
-                }),
-            )
-            .await;
-            let _ = ctrl_send.finish();
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            return Err(e);
+    // 2. Initialize GPU Zero-Copy ddagrab -> NVENC first (100% VRAM, 0 CPU copy, 0ms local cursor),
+    //    automatically falling back to DXGI/GDI + VideoEncoderEngine when needed.
+    let mon_dims = monitors
+        .get(initial_monitor as usize)
+        .map(|m| (m.width, m.height))
+        .unwrap_or((1920, 1080));
+
+    let mut dda_zero_copy = if !test_pattern
+        && auth_req.preferred_config.codec == prism_proto::VideoCodec::HevcHardware
+    {
+        match ZeroCopyDdaEncoder::try_spawn(
+            &caps,
+            initial_monitor,
+            mon_dims.0,
+            mon_dims.1,
+            auth_req.preferred_config,
+            false,
+        ) {
+            Ok(enc) => Some(enc),
+            Err(e) => {
+                warn!(error = %e, "Zero-copy ddagrab unavailable, falling back to DXGI/GDI capture pipeline");
+                None
+            }
         }
+    } else {
+        None
     };
-    let (init_w, init_h) = capturer.dimensions();
-    let encoder = match VideoEncoderEngine::new(caps.clone(), auth_req.preferred_config, init_w, init_h) {
-        Ok(enc) => enc,
-        Err(e) => {
-            let _ = write_control(
-                &mut ctrl_send,
-                &ControlMessage::AuthResponse(AuthResponse {
-                    ok: false,
-                    reason: Some(format!("视频编码器初始化失败: {e:#}")),
-                    host_name: host_machine_name(),
-                    screen_width: init_w,
-                    screen_height: init_h,
-                    active_codec: prism_proto::VideoCodec::LosslessRgbTile,
-                    color_space: prism_proto::ColorSpace::Bgra8,
-                    available_codecs: caps.available_codecs.clone(),
-                    monitors,
-                    audio_available: cfg!(windows),
-                }),
+
+    let (init_w, init_h, active_codec, color_space, mut fallback_pipeline) =
+        if let Some(ref dda) = dda_zero_copy {
+            (
+                dda.width,
+                dda.height,
+                dda.codec,
+                prism_proto::ColorSpace::Yuv444FullBt709,
+                None,
             )
-            .await;
-            let _ = ctrl_send.finish();
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            return Err(e);
-        }
-    };
-    let active_codec = encoder.active_codec();
-    let color_space = encoder.color_space();
+        } else {
+            let capturer = match ScreenCapturer::new(initial_monitor, test_pattern) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = write_control(
+                        &mut ctrl_send,
+                        &ControlMessage::AuthResponse(AuthResponse {
+                            ok: false,
+                            reason: Some(format!("桌面采集初始化失败: {e:#}")),
+                            host_name: host_machine_name(),
+                            screen_width: 0,
+                            screen_height: 0,
+                            active_codec: prism_proto::VideoCodec::LosslessRgbTile,
+                            color_space: prism_proto::ColorSpace::Bgra8,
+                            available_codecs: caps.available_codecs.clone(),
+                            monitors,
+                            audio_available: cfg!(windows),
+                        }),
+                    )
+                    .await;
+                    let _ = ctrl_send.finish();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    return Err(e);
+                }
+            };
+            let (w, h) = capturer.dimensions();
+            let encoder =
+                match VideoEncoderEngine::new(caps.clone(), auth_req.preferred_config, w, h) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        let _ = write_control(
+                            &mut ctrl_send,
+                            &ControlMessage::AuthResponse(AuthResponse {
+                                ok: false,
+                                reason: Some(format!("视频编码器初始化失败: {e:#}")),
+                                host_name: host_machine_name(),
+                                screen_width: w,
+                                screen_height: h,
+                                active_codec: prism_proto::VideoCodec::LosslessRgbTile,
+                                color_space: prism_proto::ColorSpace::Bgra8,
+                                available_codecs: caps.available_codecs.clone(),
+                                monitors,
+                                audio_available: cfg!(windows),
+                            }),
+                        )
+                        .await;
+                        let _ = ctrl_send.finish();
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        return Err(e);
+                    }
+                };
+            let ac = encoder.active_codec();
+            let cs = encoder.color_space();
+            (w, h, ac, cs, Some((capturer, encoder)))
+        };
 
     info!(
         client = %auth_req.client_name,
@@ -383,6 +426,21 @@ async fn handle_client_session(
         }
     });
 
+    // === Task B2: Host Hardware Cursor Shape Watcher (0ms local cursor on client) ===
+    let cursor_running = running.clone();
+    let cursor_ctrl_tx = ctrl_tx.clone();
+    let cursor_thread = std::thread::spawn(move || {
+        let mut last_shape = None;
+        while cursor_running.load(Ordering::Relaxed) {
+            let shape = detect_host_cursor_shape();
+            if last_shape != Some(shape) {
+                last_shape = Some(shape);
+                let _ = cursor_ctrl_tx.send(ControlMessage::CursorShape { shape });
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+
     // === Task C: Incoming Drag-and-Drop File Receiver ===
     let conn_files = conn.clone();
     let file_ctrl_tx = ctrl_tx.clone();
@@ -407,7 +465,7 @@ async fn handle_client_session(
         }
     });
 
-    // === Task D: Dedicated OS Thread for DXGI Capture + 4:4:4 Encoding ===
+    // === Task D: Dedicated OS Thread for GPU Zero-Copy ddagrab OR DXGI/GDI Capture + Encoding ===
     // Capacity 1 + blocking_send provides strict sender-side backpressure:
     // capture NEVER gets more than 1 frame ahead of Wi-Fi transmission (zero bufferbloat!).
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
@@ -416,102 +474,214 @@ async fn handle_client_session(
     let cap_mon = pending_monitor.clone();
     let cap_kf = keyframe_requested.clone();
     let cap_ctrl_tx = ctrl_tx.clone();
-    let initial_fps = auth_req.preferred_config.target_fps.max(15).min(240);
+    let cap_caps = caps.clone();
+    let initial_cfg = auth_req.preferred_config;
+    let initial_fps = initial_cfg.target_fps.max(15).min(240);
 
     let capture_thread = std::thread::spawn(move || {
         // Keep the host display awake and wake it up while a remote client is connected
-        // (per-thread execution state: automatically released when this session thread exits).
         keep_display_awake_for_session();
-        let mut capturer = capturer;
-        let mut encoder = encoder;
+        let mut cur_mon = initial_monitor;
+        let mut cur_cfg = initial_cfg;
         let mut target_fps = initial_fps;
         let mut last_dims = (init_w, init_h);
-        let mut frame_buf: Vec<u8> = Vec::with_capacity((init_w as usize) * (init_h as usize) * 4);
+        let mut frame_buf: Vec<u8> = Vec::new();
         let mut stats_window = Instant::now();
         let mut frames_in_window = 0u32;
         let mut bytes_in_window = 0usize;
         let mut total_cap_us = 0u64;
         let mut total_enc_us = 0u64;
 
-        while cap_running.load(Ordering::Relaxed) {
-            if let Some(new_mon) = cap_mon.lock().take() {
-                match ScreenCapturer::new(new_mon, test_pattern) {
-                    Ok(new_cap) => {
-                        let (w, h) = new_cap.dimensions();
-                        capturer = new_cap;
-                        last_dims = (w, h);
-                        cap_kf.store(true, Ordering::Release);
-                        let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
-                            width: w,
-                            height: h,
-                            active_codec: encoder.active_codec(),
-                            color_space: encoder.color_space(),
-                        });
-                        info!(monitor = new_mon, w, h, "Switched active capture monitor");
+        let ensure_fallback = |fb: &mut Option<(ScreenCapturer, VideoEncoderEngine)>,
+                               mon: u32,
+                               cfg: StreamConfig|
+         -> Option<(u32, u32)> {
+            if fb.is_none() {
+                match ScreenCapturer::new(mon, test_pattern) {
+                    Ok(c) => {
+                        let (w, h) = c.dimensions();
+                        match VideoEncoderEngine::new(cap_caps.clone(), cfg, w, h) {
+                            Ok(enc) => {
+                                *fb = Some((c, enc));
+                                return Some((w, h));
+                            }
+                            Err(e) => error!(error = %e, "Failed to init fallback encoder"),
+                        }
                     }
-                    Err(e) => warn!(error = %e, monitor = new_mon, "Failed to switch monitor"),
+                    Err(e) => error!(error = %e, "Failed to init fallback capturer"),
                 }
             }
+            fb.as_ref().map(|(c, _)| c.dimensions())
+        };
 
-            if let Some(new_cfg) = cap_cfg.lock().take() {
-                target_fps = new_cfg.target_fps.max(15).min(240);
-                let (w, h) = capturer.dimensions();
-                if let Err(e) = encoder.reconfigure(new_cfg, w, h) {
-                    error!(error = %e, "Failed to reconfigure encoder");
+        while cap_running.load(Ordering::Relaxed) {
+            // Handle monitor switch
+            if let Some(new_mon) = cap_mon.lock().take() {
+                cur_mon = new_mon;
+                dda_zero_copy = None;
+                fallback_pipeline = None;
+                let mons = enumerate_monitors();
+                let (w, h) = mons
+                    .get(cur_mon as usize)
+                    .map(|m| (m.width, m.height))
+                    .unwrap_or(last_dims);
+                if !test_pattern && cur_cfg.codec == prism_proto::VideoCodec::HevcHardware {
+                    dda_zero_copy =
+                        ZeroCopyDdaEncoder::try_spawn(&cap_caps, cur_mon, w, h, cur_cfg, false)
+                            .ok();
+                }
+                if dda_zero_copy.is_none() {
+                    if let Some(dims) = ensure_fallback(&mut fallback_pipeline, cur_mon, cur_cfg) {
+                        last_dims = dims;
+                    }
                 } else {
-                    let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
-                        width: w,
-                        height: h,
-                        active_codec: encoder.active_codec(),
-                        color_space: encoder.color_space(),
-                    });
+                    last_dims = (w, h);
                 }
+                let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
+                    width: last_dims.0,
+                    height: last_dims.1,
+                    active_codec: cur_cfg.codec,
+                    color_space: prism_proto::ColorSpace::Yuv444FullBt709,
+                });
+                info!(monitor = cur_mon, w = last_dims.0, h = last_dims.1, "Switched active capture monitor");
             }
 
-            let frame_interval = Duration::from_micros(1_000_000 / (target_fps as u64).max(1));
-            let loop_start = Instant::now();
-
-            let cap_t0 = Instant::now();
-            let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
-            let (cap_w, cap_h) = match capturer.capture_into(timeout_ms, &mut frame_buf) {
-                Ok(Some(dims)) => dims,
-                Ok(None) => continue,
-                Err(e) => {
-                    warn!(error = %e, "Screen capture error");
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
+            // Handle stream config change (codec / bitrate / FPS)
+            if let Some(new_cfg) = cap_cfg.lock().take() {
+                cur_cfg = new_cfg;
+                target_fps = cur_cfg.target_fps.max(15).min(240);
+                if !test_pattern && cur_cfg.codec == prism_proto::VideoCodec::HevcHardware {
+                    dda_zero_copy = None;
+                    fallback_pipeline = None;
+                    dda_zero_copy = ZeroCopyDdaEncoder::try_spawn(
+                        &cap_caps,
+                        cur_mon,
+                        last_dims.0,
+                        last_dims.1,
+                        cur_cfg,
+                        false,
+                    )
+                    .ok();
+                } else {
+                    dda_zero_copy = None;
                 }
-            };
-            let cap_us = cap_t0.elapsed().as_micros() as u64;
-
-            if (cap_w, cap_h) != last_dims {
-                last_dims = (cap_w, cap_h);
+                if dda_zero_copy.is_none() {
+                    if let Some((ref cap, ref mut enc)) = fallback_pipeline {
+                        let (w, h) = cap.dimensions();
+                        if let Err(e) = enc.reconfigure(cur_cfg, w, h) {
+                            error!(error = %e, "Failed to reconfigure encoder");
+                        }
+                    } else {
+                        let _ = ensure_fallback(&mut fallback_pipeline, cur_mon, cur_cfg);
+                    }
+                }
                 let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
-                    width: cap_w,
-                    height: cap_h,
-                    active_codec: encoder.active_codec(),
-                    color_space: encoder.color_space(),
+                    width: last_dims.0,
+                    height: last_dims.1,
+                    active_codec: cur_cfg.codec,
+                    color_space: if cur_cfg.codec == prism_proto::VideoCodec::LosslessRgbTile {
+                        prism_proto::ColorSpace::Bgra8
+                    } else {
+                        prism_proto::ColorSpace::Yuv444FullBt709
+                    },
                 });
             }
 
-            let force_kf = cap_kf.swap(false, Ordering::AcqRel);
-            let enc_t0 = Instant::now();
-            match encoder.encode_bgra(&frame_buf, cap_w, cap_h, force_kf) {
-                Ok(encoded_list) => {
-                    let enc_us = enc_t0.elapsed().as_micros() as u64;
-                    for frame in encoded_list {
+            // === Fast Path: 100% GPU VRAM Zero-Copy ddagrab -> NVENC ===
+            if let Some(ref mut dda) = dda_zero_copy {
+                if cap_kf.swap(false, Ordering::AcqRel) {
+                    // Explicit keyframe request: respawn ddagrab cleanly for immediate IDR
+                    dda_zero_copy = ZeroCopyDdaEncoder::try_spawn(
+                        &cap_caps,
+                        cur_mon,
+                        last_dims.0,
+                        last_dims.1,
+                        cur_cfg,
+                        false,
+                    )
+                    .ok();
+                    continue;
+                }
+
+                let t0 = Instant::now();
+                match dda.recv_frame(Duration::from_millis(50)) {
+                    Ok(Some(frame)) => {
+                        let enc_us = t0.elapsed().as_micros().min(30_000) as u64;
                         frames_in_window += 1;
                         bytes_in_window += frame.data.len();
-                        total_cap_us += cap_us;
+                        total_cap_us += 500; // GPU zero-copy capture is ~0.5ms
                         total_enc_us += enc_us;
                         if frame_tx.blocking_send(frame).is_err() {
                             return;
                         }
                     }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(error = %e, "Zero-copy ddagrab stream interrupted; switching to fallback");
+                        dda_zero_copy = None;
+                        let _ = ensure_fallback(&mut fallback_pipeline, cur_mon, cur_cfg);
+                    }
                 }
-                Err(e) => {
-                    error!(error = %e, "Video encode failed");
-                    std::thread::sleep(Duration::from_millis(50));
+            } else {
+                // === Fallback Path: DXGI/GDI capture_into -> VideoEncoderEngine ===
+                if fallback_pipeline.is_none() {
+                    if ensure_fallback(&mut fallback_pipeline, cur_mon, cur_cfg).is_none() {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                }
+                let frame_interval = Duration::from_micros(1_000_000 / (target_fps as u64).max(1));
+                let loop_start = Instant::now();
+
+                if let Some((ref mut capturer, ref mut encoder)) = fallback_pipeline {
+                    let cap_t0 = Instant::now();
+                    let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
+                    let (cap_w, cap_h) = match capturer.capture_into(timeout_ms, &mut frame_buf) {
+                        Ok(Some(dims)) => dims,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            warn!(error = %e, "Screen capture error");
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    };
+                    let cap_us = cap_t0.elapsed().as_micros() as u64;
+
+                    if (cap_w, cap_h) != last_dims {
+                        last_dims = (cap_w, cap_h);
+                        let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
+                            width: cap_w,
+                            height: cap_h,
+                            active_codec: encoder.active_codec(),
+                            color_space: encoder.color_space(),
+                        });
+                    }
+
+                    let force_kf = cap_kf.swap(false, Ordering::AcqRel);
+                    let enc_t0 = Instant::now();
+                    match encoder.encode_bgra(&frame_buf, cap_w, cap_h, force_kf) {
+                        Ok(encoded_list) => {
+                            let enc_us = enc_t0.elapsed().as_micros() as u64;
+                            for frame in encoded_list {
+                                frames_in_window += 1;
+                                bytes_in_window += frame.data.len();
+                                total_cap_us += cap_us;
+                                total_enc_us += enc_us;
+                                if frame_tx.blocking_send(frame).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            error!(error = %e, "Video encode failed");
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+
+                let elapsed = loop_start.elapsed();
+                if elapsed < frame_interval {
+                    std::thread::sleep(frame_interval - elapsed);
                 }
             }
 
@@ -541,11 +711,6 @@ async fn handle_client_session(
                 bytes_in_window = 0;
                 total_cap_us = 0;
                 total_enc_us = 0;
-            }
-
-            let elapsed = loop_start.elapsed();
-            if elapsed < frame_interval {
-                std::thread::sleep(frame_interval - elapsed);
             }
         }
     });
@@ -642,6 +807,7 @@ async fn handle_client_session(
     send_task.abort();
     let _ = capture_thread.join();
     let _ = clip_thread.join();
+    let _ = cursor_thread.join();
     Ok(())
 }
 

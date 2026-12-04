@@ -137,6 +137,18 @@ pub fn wake_monitor() {
     win_impl::set_monitor_power(false);
 }
 
+/// Detect the current Windows system cursor shape for 0ms client-side hardware cursor sync.
+pub fn detect_host_cursor_shape() -> prism_proto::CursorShapeKind {
+    #[cfg(windows)]
+    {
+        win_impl::detect_cursor_shape()
+    }
+    #[cfg(not(windows))]
+    {
+        prism_proto::CursorShapeKind::Default
+    }
+}
+
 pub fn uninstall_elevated_service() -> Result<()> {
     #[cfg(windows)]
     {
@@ -304,6 +316,70 @@ mod win_impl {
             );
             info!(turn_off, "Updated physical host monitor privacy power state");
         }
+    }
+
+    pub fn detect_cursor_shape() -> prism_proto::CursorShapeKind {
+        use prism_proto::CursorShapeKind;
+        use std::sync::OnceLock;
+
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+        #[repr(C)]
+        struct CursorInfo {
+            cb_size: u32,
+            flags: u32,
+            h_cursor: isize,
+            pt_screen_pos: Point,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorInfo(pci: *mut CursorInfo) -> i32;
+            fn LoadCursorW(h_instance: isize, lp_cursor_name: *const u16) -> isize;
+        }
+
+        const CURSOR_SHOWING: u32 = 0x0000_0001;
+        static STANDARD_CURSORS: OnceLock<[(isize, CursorShapeKind); 12]> = OnceLock::new();
+        let table = STANDARD_CURSORS.get_or_init(|| unsafe {
+            let load = |id: usize| LoadCursorW(0, id as *const u16);
+            [
+                (load(32512), CursorShapeKind::Default),    // IDC_ARROW
+                (load(32513), CursorShapeKind::Text),       // IDC_IBEAM
+                (load(32649), CursorShapeKind::Pointer),    // IDC_HAND
+                (load(32515), CursorShapeKind::Crosshair),  // IDC_CROSS
+                (load(32646), CursorShapeKind::Move),       // IDC_SIZEALL
+                (load(32645), CursorShapeKind::ResizeNs),   // IDC_SIZENS
+                (load(32644), CursorShapeKind::ResizeEw),   // IDC_SIZEWE
+                (load(32643), CursorShapeKind::ResizeNesw), // IDC_SIZENESW
+                (load(32642), CursorShapeKind::ResizeNwse), // IDC_SIZENWSE
+                (load(32514), CursorShapeKind::Wait),       // IDC_WAIT
+                (load(32650), CursorShapeKind::Progress),   // IDC_APPSTARTING
+                (load(32648), CursorShapeKind::NotAllowed), // IDC_NO
+            ]
+        });
+
+        let mut ci = CursorInfo {
+            cb_size: std::mem::size_of::<CursorInfo>() as u32,
+            flags: 0,
+            h_cursor: 0,
+            pt_screen_pos: Point { x: 0, y: 0 },
+        };
+        unsafe {
+            if GetCursorInfo(&mut ci) == 0 {
+                return CursorShapeKind::Default;
+            }
+        }
+        if (ci.flags & CURSOR_SHOWING) == 0 || ci.h_cursor == 0 {
+            return CursorShapeKind::Hidden;
+        }
+        for &(handle, kind) in table {
+            if handle != 0 && handle == ci.h_cursor {
+                return kind;
+            }
+        }
+        CursorShapeKind::Default
     }
 
     fn find_active_device_name(target_idx: u32) -> Option<Vec<u16>> {
