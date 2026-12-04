@@ -36,3 +36,6 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
 ] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

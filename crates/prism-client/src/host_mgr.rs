@@ -406,3 +406,51 @@ fn detect_global_ipv6() -> Option<String> {
     }
     None
 }
+
+/// Returns `(screen_recording_granted, accessibility_granted)` on macOS.
+/// Always `(true, true)` on non-macOS platforms.
+pub fn macos_permission_status() -> (bool, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+        }
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        unsafe { (CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (true, true)
+    }
+}
+
+/// Trigger native macOS Screen Recording permission prompt and open System Settings pane.
+pub fn request_macos_screen_permission() {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGRequestScreenCaptureAccess() -> bool;
+        }
+        unsafe {
+            let _ = CGRequestScreenCaptureAccess();
+        }
+        let _ = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .spawn();
+    }
+}
+
+/// Open macOS System Settings -> Privacy & Security -> Accessibility so user can allow remote mouse/keyboard control.
+pub fn open_macos_accessibility_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+}

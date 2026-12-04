@@ -1446,20 +1446,97 @@ fn render_host_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActi
     }
 
     if cfg!(target_os = "macos") {
+        let (screen_ok, ax_ok) = crate::host_mgr::macos_permission_status();
         egui::Frame::none()
-            .fill(Color32::from_rgba_unmultiplied(16, 30, 52, 220))
+            .fill(if screen_ok && ax_ok {
+                Color32::from_rgba_unmultiplied(12, 42, 32, 220)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 32, 52, 235)
+            })
             .stroke(Stroke::new(
                 1.0_f32,
-                Color32::from_rgba_unmultiplied(56, 189, 248, 85),
+                if screen_ok && ax_ok {
+                    Color32::from_rgba_unmultiplied(52, 211, 153, 95)
+                } else {
+                    Color32::from_rgba_unmultiplied(251, 191, 36, 110)
+                },
             ))
-            .rounding(egui::Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(16.0, 11.0))
+            .rounding(egui::Rounding::same(14.0))
+            .inner_margin(Margin::symmetric(16.0, 12.0))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("macOS 双端被控提示：首次被 Windows 远程控制时，请在「系统设置 → 隐私与安全性」中为 PrismDesk 开启「屏幕录制」与「辅助功能」权限。")
-                        .size(12.0)
-                        .color(Color32::from_rgb(186, 224, 255)),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("macOS 被控权限状态")
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    if screen_ok {
+                        theme::pill_badge(
+                            ui,
+                            "屏幕录制 · 已授权",
+                            theme::ACCENT_EMERALD,
+                            theme::ACCENT_EMERALD_BG,
+                        );
+                    } else {
+                        theme::pill_badge(
+                            ui,
+                            "屏幕录制 · 未授权",
+                            theme::ACCENT_AMBER,
+                            Color32::from_rgba_unmultiplied(64, 44, 14, 220),
+                        );
+                    }
+                    if ax_ok {
+                        theme::pill_badge(
+                            ui,
+                            "辅助功能 · 已授权",
+                            theme::ACCENT_EMERALD,
+                            theme::ACCENT_EMERALD_BG,
+                        );
+                    } else {
+                        theme::pill_badge(
+                            ui,
+                            "辅助功能 · 未授权",
+                            theme::ACCENT_AMBER,
+                            Color32::from_rgba_unmultiplied(64, 44, 14, 220),
+                        );
+                    }
+                });
+                if !screen_ok || !ax_ok {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("勾选 PrismDesk 后如仍显示未授权，点击右上角「停止服务」再「启动被控服务」或重启一次 PrismDesk 即刻生效。")
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if !screen_ok
+                            && ui
+                                .add(theme::emerald_button(
+                                    "一键申请屏幕录制权限",
+                                    Vec2::new(168.0, 32.0),
+                                ))
+                                .clicked()
+                        {
+                            crate::host_mgr::request_macos_screen_permission();
+                            act.toast_msg =
+                                Some("已打开「屏幕录制」设置，勾选 PrismDesk 即可共享 Mac 桌面！".into());
+                        }
+                        if !ax_ok
+                            && ui
+                                .add(theme::ghost_button(
+                                    "打开辅助功能设置 (允许鼠键控制)",
+                                    Vec2::new(210.0, 32.0),
+                                ))
+                                .clicked()
+                        {
+                            crate::host_mgr::open_macos_accessibility_settings();
+                            act.toast_msg =
+                                Some("已打开「辅助功能」设置，添加并勾选 PrismDesk 即可远程操控！".into());
+                        }
+                    });
+                }
             });
         ui.add_space(14.0);
     }
