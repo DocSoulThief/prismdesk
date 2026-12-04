@@ -1,6 +1,7 @@
 //! Persistent saved device cards (`devices.json`), multi-address UDP latency racing,
 //! and one-click `PRISM1:` pairing tokens (UU-Remote style).
 
+use crate::decoder::DecodedFrame;
 use prism_proto::VideoCodec;
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, UdpSocket};
@@ -38,6 +39,20 @@ impl SavedDevice {
             out.push(b.to_string());
         }
         out
+    }
+
+    /// Deterministic filesystem-safe key used to cache live desktop screenshot thumbnails.
+    pub fn thumb_key(&self) -> String {
+        let raw = if self.is_direct && !self.direct_addr.trim().is_empty() {
+            self.direct_addr.trim()
+        } else if !self.peer_id.trim().is_empty() {
+            self.peer_id.trim()
+        } else {
+            self.name.trim()
+        };
+        raw.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect()
     }
 }
 
@@ -309,4 +324,121 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn thumbs_dir() -> PathBuf {
+    config_path()
+        .parent()
+        .map(|p| p.join("thumbs"))
+        .unwrap_or_else(|| PathBuf::from("thumbs"))
+}
+
+fn thumb_path(key: &str) -> PathBuf {
+    thumbs_dir().join(format!("{key}.pthumb"))
+}
+
+/// Downscale a live decoded remote desktop frame to a crisp ~480px-wide RGBA thumbnail
+/// and persist it as a compact Zstd-compressed `.pthumb` file (zero extra dependencies).
+pub fn save_thumbnail_from_frame(key: &str, frame: &DecodedFrame) -> Option<(usize, usize, Vec<u8>)> {
+    let (src_w, src_h) = match frame {
+        DecodedFrame::Yuv444 { width, height, .. }
+        | DecodedFrame::Rgba8 { width, height, .. }
+        | DecodedFrame::Bgra8 { width, height, .. } => (*width as usize, *height as usize),
+    };
+    if src_w < 16 || src_h < 16 {
+        return None;
+    }
+
+    let dst_w = 480usize.min(src_w);
+    let dst_h = ((dst_w * src_h) / src_w).clamp(160, 340);
+    let mut rgba = vec![0u8; dst_w * dst_h * 4];
+
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+
+            let (mut r_acc, mut g_acc, mut b_acc) = (0u32, 0u32, 0u32);
+            for &(sx, sy) in &[(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)] {
+                let (r, g, b) = sample_rgb(frame, src_w, sx, sy);
+                r_acc += r as u32;
+                g_acc += g as u32;
+                b_acc += b as u32;
+            }
+            let out_idx = (dy * dst_w + dx) * 4;
+            rgba[out_idx] = (r_acc / 4) as u8;
+            rgba[out_idx + 1] = (g_acc / 4) as u8;
+            rgba[out_idx + 2] = (b_acc / 4) as u8;
+            rgba[out_idx + 3] = 255;
+        }
+    }
+
+    let dir = thumbs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut raw = Vec::with_capacity(8 + rgba.len());
+    raw.extend_from_slice(&(dst_w as u32).to_le_bytes());
+    raw.extend_from_slice(&(dst_h as u32).to_le_bytes());
+    raw.extend_from_slice(&rgba);
+    if let Ok(compressed) = zstd::bulk::compress(&raw, 3) {
+        let tmp = dir.join(format!("{key}.pthumb.tmp"));
+        let dst = thumb_path(key);
+        if std::fs::write(&tmp, compressed).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+    Some((dst_w, dst_h, rgba))
+}
+
+#[inline]
+fn sample_rgb(frame: &DecodedFrame, stride: usize, x: usize, y: usize) -> (u8, u8, u8) {
+    let idx = y * stride + x;
+    match frame {
+        DecodedFrame::Rgba8 { rgba, .. } => {
+            let o = idx * 4;
+            if o + 2 < rgba.len() {
+                (rgba[o], rgba[o + 1], rgba[o + 2])
+            } else {
+                (0, 0, 0)
+            }
+        }
+        DecodedFrame::Bgra8 { bgra, .. } => {
+            let o = idx * 4;
+            if o + 2 < bgra.len() {
+                (bgra[o + 2], bgra[o + 1], bgra[o])
+            } else {
+                (0, 0, 0)
+            }
+        }
+        DecodedFrame::Yuv444 { y, u, v, .. } => {
+            if idx >= y.len() || idx >= u.len() || idx >= v.len() {
+                return (0, 0, 0);
+            }
+            let yf = y[idx] as f32;
+            let uf = u[idx] as f32 - 128.0;
+            let vf = v[idx] as f32 - 128.0;
+            // BT.709 full-range YUV -> RGB
+            let r = (yf + 1.5748 * vf).clamp(0.0, 255.0) as u8;
+            let g = (yf - 0.1873 * uf - 0.4681 * vf).clamp(0.0, 255.0) as u8;
+            let b = (yf + 1.8556 * uf).clamp(0.0, 255.0) as u8;
+            (r, g, b)
+        }
+    }
+}
+
+/// Load a cached live desktop screenshot thumbnail from disk.
+pub fn load_thumbnail(key: &str) -> Option<(usize, usize, Vec<u8>)> {
+    let bytes = std::fs::read(thumb_path(key)).ok()?;
+    let raw = zstd::bulk::decompress(&bytes, 4 * 1024 * 1024).ok()?;
+    if raw.len() < 8 {
+        return None;
+    }
+    let w = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(raw[4..8].try_into().ok()?) as usize;
+    let rgba = raw[8..].to_vec();
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 {
+        return None;
+    }
+    Some((w, h, rgba))
 }

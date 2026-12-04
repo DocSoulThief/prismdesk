@@ -1,4 +1,4 @@
-//! Commercial-grade dark-glass desktop UI, UU-Remote poster device cards, and Dynamic Island HUD (PrismDesk v0.6.0).
+//! Commercial-grade dark-glass desktop UI, live desktop screenshot poster cards, and Dynamic Island HUD (PrismDesk v0.7.0).
 
 use crate::devices::{decode_pairing_code, encode_pairing_code, DeviceProbeStatus, SavedDevice};
 use crate::host_mgr::{HostServiceManager, HostUiConfig};
@@ -48,6 +48,7 @@ pub struct UiViewState<'a> {
     pub pairing_import_input: &'a mut String,
     pub saved_devices: &'a [SavedDevice],
     pub probe_snapshot: &'a HashMap<String, DeviceProbeStatus>,
+    pub device_thumbs: &'a HashMap<String, egui::TextureHandle>,
     pub host_cfg: &'a mut HostUiConfig,
     pub host_mgr: &'a HostServiceManager,
     pub conn_state: &'a ConnectionState,
@@ -99,13 +100,14 @@ pub fn render_ui(ctx: &egui::Context, st: &mut UiViewState<'_>) -> UiActions {
                     .fill(Color32::from_rgba_unmultiplied(15, 22, 36, 245))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(59, 130, 246, 150),
+                        Color32::from_rgba_unmultiplied(59, 130, 246, 155),
                     ))
                     .rounding(egui::Rounding::same(12.0))
                     .inner_margin(Margin::symmetric(18.0, 10.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
                             theme::paint_status_dot(ui.painter(), dot_rect.center(), true);
                             ui.label(
                                 RichText::new(msg)
@@ -140,7 +142,7 @@ fn render_floating_hud(
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(11, 15, 24, 240))
+                    .fill(Color32::from_rgba_unmultiplied(10, 14, 23, 242))
                     .stroke(Stroke::new(
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(96, 130, 188, 95),
@@ -340,35 +342,39 @@ fn render_floating_hud(
                             });
 
                             if audio_available {
-                                let label = if *st.is_muted { "已静音" } else { "声音" };
-                                let fg = if *st.is_muted {
-                                    theme::TEXT_MUTED
-                                } else {
-                                    theme::TEXT_PRIMARY
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(label).size(12.5).color(fg))
-                                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
-                                            .rounding(egui::Rounding::same(8.0)),
-                                    )
-                                    .on_hover_text("开关主机声音")
-                                    .clicked()
+                                let muted = *st.is_muted;
+                                if theme::icon_pill_button(
+                                    ui,
+                                    Vec2::new(28.0, 26.0),
+                                    if muted { "取消静音" } else { "静音主机音频" },
+                                    move |p, r, c| icons::paint_speaker_icon(p, r, c, muted),
+                                )
+                                .clicked()
                                 {
                                     *st.is_muted = !*st.is_muted;
                                     act.set_muted = Some(*st.is_muted);
                                 }
                             }
 
-                            let fs_label = if st.form.fullscreen { "退出全屏" } else { "全屏" };
-                            if ui.button(fs_label).clicked() {
+                            let is_fs = st.form.fullscreen;
+                            if theme::icon_pill_button(
+                                ui,
+                                Vec2::new(28.0, 26.0),
+                                if is_fs { "退出全屏" } else { "全屏显示" },
+                                move |p, r, c| icons::paint_fullscreen_icon(p, r, c, is_fs),
+                            )
+                            .clicked()
+                            {
                                 act.toggle_fs = true;
                             }
 
-                            if ui
-                                .button("收起")
-                                .on_hover_text("收起控制条 (F9)")
-                                .clicked()
+                            if theme::icon_pill_button(
+                                ui,
+                                Vec2::new(26.0, 26.0),
+                                "收起悬浮条 (F9)",
+                                |p, r, c| icons::paint_chevron_icon(p, r, c, true),
+                            )
+                            .clicked()
                             {
                                 st.form.show_hud = false;
                             }
@@ -384,14 +390,15 @@ fn render_floating_hud(
         egui::Area::new(egui::Id::new("prism_hud_pill_collapsed"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 5.0))
             .show(ctx, |ui| {
-                let pill_text = format!("{:.0}ms · {:.0} fps  展开", st.stats.rtt_ms, st.stats.decode_fps);
+                let pill_text =
+                    format!("{:.0}ms · {:.0} fps  展开", st.stats.rtt_ms, st.stats.decode_fps);
                 let resp = ui.add(
                     egui::Button::new(
                         RichText::new(pill_text)
                             .size(11.5)
                             .color(Color32::from_rgba_unmultiplied(226, 236, 250, 230)),
                     )
-                    .fill(Color32::from_rgba_unmultiplied(12, 17, 27, 190))
+                    .fill(Color32::from_rgba_unmultiplied(12, 17, 27, 195))
                     .stroke(Stroke::new(
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(88, 118, 168, 130),
@@ -409,7 +416,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
     // === Left Sidebar Navigation Rail ===
     egui::SidePanel::left("prism_sidebar")
         .resizable(false)
-        .exact_width(214.0)
+        .exact_width(216.0)
         .frame(
             egui::Frame::none()
                 .fill(theme::BG_SIDEBAR)
@@ -420,7 +427,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
             // Brand Header with custom geometric vector prism logo
             ui.horizontal(|ui| {
                 let (logo_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(32.0, 32.0), egui::Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(34.0, 34.0), egui::Sense::hover());
                 icons::paint_prism_logo(ui.painter(), logo_rect);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
@@ -435,7 +442,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
                         );
                         theme::pill_badge(
                             ui,
-                            "v0.6",
+                            "v0.7",
                             theme::ACCENT_CYAN,
                             Color32::from_rgba_unmultiplied(14, 48, 72, 220),
                         );
@@ -541,7 +548,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
             });
         });
 
-    // === Main Content Area with subtle atmospheric aurora glow ===
+    // === Main Content Area with atmospheric aurora glow ===
     egui::CentralPanel::default()
         .frame(egui::Frame::none().fill(theme::BG_CANVAS))
         .show(ctx, |ui| {
@@ -688,7 +695,7 @@ fn render_devices_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiA
         ui.add_space(16.0);
     }
 
-    // Device Cards Grid — UU-Remote Pro Two-Part Poster Cards
+    // Device Cards Grid — UU-Remote Pro Two-Part Poster Cards with Live Desktop Screenshots
     if st.saved_devices.is_empty() && !*st.show_add_device {
         theme::card_frame().show(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -726,7 +733,7 @@ fn render_devices_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiA
         });
     } else if !st.saved_devices.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(18.0, 18.0);
+            ui.spacing_mut().item_spacing = Vec2::new(20.0, 20.0);
             for (idx, dev) in st.saved_devices.iter().enumerate() {
                 render_poster_device_card(ui, idx, dev, st, act);
             }
@@ -875,8 +882,8 @@ fn render_devices_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiA
 }
 
 /// UU-Remote Pro inspired two-part device poster card:
-/// Top 116px atmospheric desktop preview poster with frosted telemetry & action pills,
-/// Bottom clean info section with dual-route badge and full-width gradient CTA button.
+/// Top 144px live desktop screenshot (or rich atmospheric poster fallback) with vignette scrim,
+/// glowing status pill & crisp vector edit/delete controls; bottom info + smooth gradient CTA.
 fn render_poster_device_card(
     ui: &mut egui::Ui,
     idx: usize,
@@ -886,14 +893,15 @@ fn render_poster_device_card(
 ) {
     let probe = st.probe_snapshot.get(dev.direct_addr.trim());
     let online = probe.map(|p| p.online).unwrap_or(false);
-    let card_w = 320.0;
+    let thumb = st.device_thumbs.get(&dev.thumb_key());
+    let card_w = 340.0;
 
-    egui::Frame::none()
+    let card_resp = egui::Frame::none()
         .fill(theme::BG_CARD)
         .stroke(Stroke::new(
             1.0_f32,
             if online {
-                Color32::from_rgba_unmultiplied(59, 130, 246, 75)
+                Color32::from_rgba_unmultiplied(59, 130, 246, 85)
             } else {
                 theme::BORDER_SUBTLE
             },
@@ -904,10 +912,37 @@ fn render_poster_device_card(
             ui.set_width(card_w);
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            // === Part 1: Top Atmospheric Desktop Preview Poster ===
-            let (poster_rect, _) =
-                ui.allocate_exact_size(Vec2::new(card_w, 114.0), egui::Sense::hover());
-            icons::paint_device_poster_art(ui.painter(), poster_rect, online);
+            // === Part 1: Top 144px Live Screenshot or Atmospheric Poster ===
+            let (poster_rect, poster_resp) =
+                ui.allocate_exact_size(Vec2::new(card_w, 144.0), egui::Sense::click());
+
+            if let Some(tex) = thumb {
+                // Aspect-fill UV crop so any 16:9 / 16:10 / ultrawide desktop fills cleanly without stretching
+                let tex_size = tex.size_vec2();
+                let tex_aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.1);
+                let rect_aspect = poster_rect.width() / poster_rect.height().max(1.0);
+                let uv = if tex_aspect > rect_aspect {
+                    let frac = rect_aspect / tex_aspect;
+                    let pad = (1.0 - frac) * 0.5;
+                    Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+                } else {
+                    let frac = tex_aspect / rect_aspect;
+                    let pad = (1.0 - frac) * 0.5;
+                    Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+                };
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                mesh.add_rect_with_uv(poster_rect, uv, Color32::WHITE);
+                ui.painter().add(egui::Shape::mesh(mesh));
+                theme::paint_poster_scrim(ui.painter(), poster_rect);
+            } else {
+                icons::paint_device_poster_art(ui.painter(), poster_rect, online);
+            }
+
+            // Clicking the poster directly also connects!
+            let is_connecting = matches!(st.conn_state, ConnectionState::Connecting(_));
+            if poster_resp.clicked() && !is_connecting {
+                act.connect_card = Some(idx);
+            }
 
             // Subtle bottom divider separating poster and body
             ui.painter().line_segment(
@@ -916,7 +951,7 @@ fn render_poster_device_card(
             );
 
             // Overlay: Top-Left Frosted Status Pill
-            let status_pos = Pos2::new(poster_rect.left() + 12.0, poster_rect.top() + 11.0);
+            let status_pos = Pos2::new(poster_rect.left() + 12.0, poster_rect.top() + 12.0);
             let status_text = if let Some(p) = probe {
                 if p.online {
                     format!("在线 · {:.0}ms · {}", p.rtt_ms.unwrap_or(0.0), p.via_label)
@@ -936,24 +971,22 @@ fn render_poster_device_card(
                 egui::FontId::proportional(11.5),
                 status_col,
             );
-            let pill_rect = Rect::from_min_size(
-                status_pos,
-                Vec2::new(galley.size().x + 28.0, 22.0),
-            );
+            let pill_rect =
+                Rect::from_min_size(status_pos, Vec2::new(galley.size().x + 28.0, 23.0));
             ui.painter().rect_filled(
                 pill_rect,
-                11.0,
-                Color32::from_rgba_unmultiplied(9, 13, 22, 205),
+                11.5,
+                Color32::from_rgba_unmultiplied(9, 13, 22, 215),
             );
             ui.painter().rect_stroke(
                 pill_rect,
-                11.0,
+                11.5,
                 Stroke::new(
                     1.0_f32,
                     if online {
-                        Color32::from_rgba_unmultiplied(52, 211, 153, 80)
+                        Color32::from_rgba_unmultiplied(52, 211, 153, 90)
                     } else {
-                        Color32::from_rgba_unmultiplied(148, 163, 184, 45)
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 50)
                     },
                 ),
             );
@@ -971,6 +1004,32 @@ fn render_poster_device_card(
                 status_col,
             );
 
+            // Overlay: Bottom-Left subtle Live Cover badge when real screenshot is shown
+            if thumb.is_some() {
+                let live_galley = ui.painter().layout_no_wrap(
+                    "实时画面封面".to_string(),
+                    egui::FontId::proportional(10.5),
+                    Color32::from_rgba_unmultiplied(210, 225, 248, 210),
+                );
+                let live_rect = Rect::from_min_size(
+                    Pos2::new(poster_rect.left() + 12.0, poster_rect.bottom() - 28.0),
+                    Vec2::new(live_galley.size().x + 14.0, 20.0),
+                );
+                ui.painter().rect_filled(
+                    live_rect,
+                    6.0,
+                    Color32::from_rgba_unmultiplied(9, 13, 22, 180),
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        live_rect.left() + 7.0,
+                        live_rect.center().y - live_galley.size().y * 0.5,
+                    ),
+                    live_galley,
+                    Color32::from_rgba_unmultiplied(210, 225, 248, 210),
+                );
+            }
+
             // Overlay: Bottom-Right Spec Pill (e.g. 60Hz · 15M · HEVC)
             let short_codec = match dev.codec {
                 VideoCodec::HevcHardware => "HEVC",
@@ -986,21 +1045,18 @@ fn render_poster_device_card(
             );
             let spec_w = spec_galley.size().x + 16.0;
             let spec_rect = Rect::from_min_size(
-                Pos2::new(
-                    poster_rect.right() - spec_w - 12.0,
-                    poster_rect.bottom() - 28.0,
-                ),
+                Pos2::new(poster_rect.right() - spec_w - 12.0, poster_rect.bottom() - 28.0),
                 Vec2::new(spec_w, 20.0),
             );
             ui.painter().rect_filled(
                 spec_rect,
                 6.0,
-                Color32::from_rgba_unmultiplied(9, 13, 22, 195),
+                Color32::from_rgba_unmultiplied(9, 13, 22, 205),
             );
             ui.painter().rect_stroke(
                 spec_rect,
                 6.0,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 65)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 75)),
             );
             ui.painter().galley(
                 Pos2::new(
@@ -1011,37 +1067,31 @@ fn render_poster_device_card(
                 Color32::from_rgb(186, 214, 255),
             );
 
-            // Overlay: Top-Right Edit / Delete interactive buttons
+            // Overlay: Top-Right Crisp Vector Edit & Delete Pill Buttons
             let actions_rect = Rect::from_min_size(
-                Pos2::new(poster_rect.right() - 84.0, poster_rect.top() + 10.0),
-                Vec2::new(72.0, 24.0),
+                Pos2::new(poster_rect.right() - 68.0, poster_rect.top() + 11.0),
+                Vec2::new(56.0, 26.0),
             );
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(actions_rect), |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("×").size(13.0).color(theme::TEXT_SECONDARY))
-                                .fill(Color32::from_rgba_unmultiplied(9, 13, 22, 195))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 45)))
-                                .rounding(egui::Rounding::same(6.0))
-                                .min_size(Vec2::new(24.0, 22.0)),
-                        )
-                        .on_hover_text("删除卡片")
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if theme::icon_pill_button(
+                        ui,
+                        Vec2::new(25.0, 25.0),
+                        "删除设备卡片",
+                        icons::paint_close_icon,
+                    )
+                    .clicked()
                     {
                         act.delete_card = Some(idx);
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("编辑").size(11.0).color(theme::TEXT_SECONDARY))
-                                .fill(Color32::from_rgba_unmultiplied(9, 13, 22, 195))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 45)))
-                                .rounding(egui::Rounding::same(6.0))
-                                .min_size(Vec2::new(38.0, 22.0)),
-                        )
-                        .on_hover_text("编辑设备配置")
-                        .clicked()
+                    if theme::icon_pill_button(
+                        ui,
+                        Vec2::new(25.0, 25.0),
+                        "编辑设备配置",
+                        icons::paint_edit_icon,
+                    )
+                    .clicked()
                     {
                         act.edit_card = Some(idx);
                     }
@@ -1054,7 +1104,6 @@ fn render_poster_device_card(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    // Device Name + Dual-Route indicator pill
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(&dev.name)
@@ -1068,13 +1117,12 @@ fn render_poster_device_card(
                                     ui,
                                     "双线竞速",
                                     theme::ACCENT_CYAN,
-                                    Color32::from_rgba_unmultiplied(14, 48, 72, 210),
+                                    Color32::from_rgba_unmultiplied(14, 48, 72, 215),
                                 );
                             });
                         }
                     });
 
-                    // Compact endpoint line
                     let route_text = if !dev.backup_addr.trim().is_empty() {
                         format!("{}  /  {}", dev.direct_addr, dev.backup_addr)
                     } else if dev.is_direct {
@@ -1094,8 +1142,6 @@ fn render_poster_device_card(
 
                     ui.add_space(4.0);
 
-                    // Full-width Gradient CTA Button with Lightning Bolt Vector Icon
-                    let is_connecting = matches!(st.conn_state, ConnectionState::Connecting(_));
                     if theme::gradient_cta_button(
                         ui,
                         "连接桌面",
@@ -1109,6 +1155,15 @@ fn render_poster_device_card(
                     }
                 });
         });
+
+    // Subtle hover elevation ring around entire card
+    if card_resp.response.hovered() {
+        ui.painter().rect_stroke(
+            card_resp.response.rect,
+            16.0,
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 150)),
+        );
+    }
 }
 
 fn render_host_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActions) {
@@ -1168,7 +1223,7 @@ fn render_host_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActi
         return;
     }
 
-    // Hero Host Status & Quick Pairing Card
+    // Hero Host Status & Recessed Identity Tiles Card
     theme::card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             let online = st.host_mgr.running;
@@ -1213,50 +1268,86 @@ fn render_host_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActi
             });
         });
 
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(14.0);
+        ui.add_space(16.0);
 
-        // Recessed Identity & Password Boxes
+        // Two sleek side-by-side recessed dark-glass identity tiles (UU-Remote / Linear Pro style)
         let id_display = format_peer_id(st.host_cfg.peer_id);
-        egui::Grid::new("host_identity_grid")
-            .num_columns(3)
-            .spacing([16.0, 12.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("本机设备 ID").size(13.0).color(theme::TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(&id_display)
-                        .size(21.0)
-                        .monospace()
-                        .strong()
-                        .color(theme::ACCENT_EMERALD),
-                );
-                if ui
-                    .add(theme::ghost_button("复制", Vec2::new(58.0, 28.0)))
-                    .clicked()
-                {
-                    ui.output_mut(|o| o.copied_text = id_display.clone());
-                    act.toast_msg = Some("已复制设备 ID".into());
-                }
-                ui.end_row();
+        let tile_w = ((ui.available_width() - 14.0) * 0.5).max(220.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
 
-                ui.label(RichText::new("固定共享密码").size(13.0).color(theme::TEXT_SECONDARY));
-                let resp = ui.add_enabled(
-                    !st.host_mgr.running,
-                    egui::TextEdit::singleline(&mut st.host_cfg.password).desired_width(190.0),
-                );
-                if resp.changed() {
-                    act.save_host_cfg = true;
-                }
-                if ui
-                    .add(theme::ghost_button("复制", Vec2::new(58.0, 28.0)))
-                    .clicked()
-                {
-                    ui.output_mut(|o| o.copied_text = st.host_cfg.password.clone());
-                    act.toast_msg = Some("已复制连接密码".into());
-                }
-                ui.end_row();
+            // Tile 1: Device ID
+            theme::recessed_tile_frame().show(ui, |ui| {
+                ui.set_width(tile_w - 32.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new("本机设备 ID")
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(&id_display)
+                                .size(22.0)
+                                .monospace()
+                                .strong()
+                                .color(theme::ACCENT_EMERALD),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_pill_button(
+                            ui,
+                            Vec2::new(30.0, 30.0),
+                            "复制设备 ID",
+                            icons::paint_copy_icon,
+                        )
+                        .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = id_display.clone());
+                            act.toast_msg = Some("已复制设备 ID".into());
+                        }
+                    });
+                });
             });
+
+            // Tile 2: Fixed Password
+            theme::recessed_tile_frame().show(ui, |ui| {
+                ui.set_width(tile_w - 32.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new("固定共享密码")
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        let resp = ui.add_enabled(
+                            !st.host_mgr.running,
+                            egui::TextEdit::singleline(&mut st.host_cfg.password)
+                                .font(egui::FontId::monospace(16.0))
+                                .desired_width((tile_w - 92.0).max(120.0)),
+                        );
+                        if resp.changed() {
+                            act.save_host_cfg = true;
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_pill_button(
+                            ui,
+                            Vec2::new(30.0, 30.0),
+                            "复制连接密码",
+                            icons::paint_copy_icon,
+                        )
+                        .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = st.host_cfg.password.clone());
+                            act.toast_msg = Some("已复制连接密码".into());
+                        }
+                    });
+                });
+            });
+        });
 
         ui.add_space(16.0);
 

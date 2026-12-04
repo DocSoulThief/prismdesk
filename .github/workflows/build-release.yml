@@ -3,7 +3,6 @@ name: Build PrismDesk Apps (macOS Universal / Windows / Linux)
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]
   workflow_dispatch:
 
 jobs:
@@ -40,9 +39,9 @@ jobs:
               <key>CFBundleIdentifier</key>
               <string>com.prismdesk.client</string>
               <key>CFBundleVersion</key>
-              <string>0.6.0</string>
+              <string>0.7.0</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.6.0</string>
+              <string>0.7.0</string>
               <key>CFBundleExecutable</key>
               <string>PrismDesk</string>
               <key>CFBundlePackageType</key>

@@ -5,10 +5,10 @@ use egui::{Color32, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, V
 
 pub const BG_CANVAS: Color32 = Color32::from_rgb(9, 11, 16);
 pub const BG_SIDEBAR: Color32 = Color32::from_rgb(12, 15, 22);
-pub const BG_CARD: Color32 = Color32::from_rgb(17, 21, 31);
+pub const BG_CARD: Color32 = Color32::from_rgb(16, 20, 30);
 pub const BG_CARD_ELEVATED: Color32 = Color32::from_rgb(23, 29, 43);
-pub const BG_INPUT: Color32 = Color32::from_rgb(11, 14, 21);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(33, 41, 58);
+pub const BG_INPUT: Color32 = Color32::from_rgb(10, 13, 20);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(32, 40, 56);
 pub const BORDER_HIGHLIGHT: Color32 = Color32::from_rgb(56, 70, 98);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 247, 254);
@@ -40,10 +40,10 @@ pub fn apply_prism_theme(ctx: &egui::Context) {
     v.window_rounding = egui::Rounding::same(14.0);
     v.menu_rounding = egui::Rounding::same(12.0);
     v.popup_shadow = egui::epaint::Shadow {
-        offset: Vec2::new(0.0, 8.0),
-        blur: 20.0,
+        offset: Vec2::new(0.0, 10.0),
+        blur: 24.0,
         spread: 0.0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 155),
     };
 
     v.widgets.noninteractive.bg_fill = BG_CARD;
@@ -80,25 +80,55 @@ pub fn apply_prism_theme(ctx: &egui::Context) {
 /// Paint subtle atmospheric top ambient mesh glow across the main canvas.
 pub fn paint_canvas_ambient_bg(painter: &egui::Painter, rect: Rect) {
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), Color32::from_rgb(13, 20, 34));
-    mesh.colored_vertex(rect.right_top(), Color32::from_rgb(14, 17, 30));
+    mesh.colored_vertex(rect.left_top(), Color32::from_rgb(13, 21, 36));
+    mesh.colored_vertex(rect.right_top(), Color32::from_rgb(15, 18, 32));
     mesh.colored_vertex(rect.right_bottom(), BG_CANVAS);
     mesh.colored_vertex(rect.left_bottom(), BG_CANVAS);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(egui::Shape::mesh(mesh));
 
-    // Soft subtle aurora glow behind top header
+    // Soft dual aurora glow behind top header
     painter.circle_filled(
-        Pos2::new(rect.left() + rect.width() * 0.25, rect.top() - 40.0),
-        240.0,
-        Color32::from_rgba_unmultiplied(37, 99, 235, 16),
+        Pos2::new(rect.left() + rect.width() * 0.22, rect.top() - 45.0),
+        260.0,
+        Color32::from_rgba_unmultiplied(37, 99, 235, 18),
     );
     painter.circle_filled(
-        Pos2::new(rect.right() - rect.width() * 0.20, rect.top() - 20.0),
-        210.0,
-        Color32::from_rgba_unmultiplied(16, 185, 129, 11),
+        Pos2::new(rect.right() - rect.width() * 0.18, rect.top() - 25.0),
+        220.0,
+        Color32::from_rgba_unmultiplied(16, 185, 129, 12),
     );
+}
+
+/// Paint a smooth dark vignette scrim over a real desktop screenshot poster so top/bottom badges pop.
+pub fn paint_poster_scrim(painter: &egui::Painter, rect: Rect) {
+    // Top subtle shadow for status pills
+    let top_h = rect.height() * 0.42;
+    let top_rect = Rect::from_min_size(rect.left_top(), Vec2::new(rect.width(), top_h));
+    let mut top_mesh = egui::Mesh::default();
+    top_mesh.colored_vertex(top_rect.left_top(), Color32::from_rgba_unmultiplied(8, 11, 18, 145));
+    top_mesh.colored_vertex(top_rect.right_top(), Color32::from_rgba_unmultiplied(8, 11, 18, 145));
+    top_mesh.colored_vertex(top_rect.right_bottom(), Color32::TRANSPARENT);
+    top_mesh.colored_vertex(top_rect.left_bottom(), Color32::TRANSPARENT);
+    top_mesh.add_triangle(0, 1, 2);
+    top_mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(top_mesh));
+
+    // Bottom smooth fade into card surface
+    let bot_h = rect.height() * 0.48;
+    let bot_rect = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.bottom() - bot_h),
+        rect.right_bottom(),
+    );
+    let mut bot_mesh = egui::Mesh::default();
+    bot_mesh.colored_vertex(bot_rect.left_top(), Color32::TRANSPARENT);
+    bot_mesh.colored_vertex(bot_rect.right_top(), Color32::TRANSPARENT);
+    bot_mesh.colored_vertex(bot_rect.right_bottom(), Color32::from_rgba_unmultiplied(16, 20, 30, 225));
+    bot_mesh.colored_vertex(bot_rect.left_bottom(), Color32::from_rgba_unmultiplied(16, 20, 30, 225));
+    bot_mesh.add_triangle(0, 1, 2);
+    bot_mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(bot_mesh));
 }
 
 pub fn card_frame() -> egui::Frame {
@@ -107,6 +137,14 @@ pub fn card_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .rounding(egui::Rounding::same(16.0))
         .inner_margin(Margin::same(20.0))
+}
+
+pub fn recessed_tile_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(egui::Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(16.0, 13.0))
 }
 
 pub fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
@@ -126,54 +164,69 @@ pub fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
 /// Paint a crisp glowing status dot (emerald online pulse or muted offline).
 pub fn paint_status_dot(painter: &egui::Painter, center: Pos2, online: bool) {
     if online {
-        painter.circle_filled(center, 6.5, Color32::from_rgba_unmultiplied(52, 211, 153, 45));
+        painter.circle_filled(center, 6.8, Color32::from_rgba_unmultiplied(52, 211, 153, 48));
         painter.circle_filled(center, 3.6, ACCENT_EMERALD);
     } else {
         painter.circle_filled(center, 3.4, TEXT_MUTED);
     }
 }
 
-/// Commercial-grade gradient CTA button (electric blue -> indigo) with glass top bevel + optional bolt icon.
+/// True smooth vertex-gradient CTA button (electric blue -> indigo) with glass specular top edge + hover glow.
 pub fn gradient_cta_button(ui: &mut Ui, label: &str, size: Vec2, with_bolt: bool, enabled: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let painter = ui.painter();
 
     let (c_left, c_right) = if !enabled {
-        (Color32::from_rgb(35, 44, 62), Color32::from_rgb(35, 44, 62))
+        (Color32::from_rgb(34, 42, 60), Color32::from_rgb(34, 42, 60))
     } else if resp.is_pointer_button_down_on() {
         (Color32::from_rgb(29, 78, 216), Color32::from_rgb(67, 56, 202))
     } else if resp.hovered() {
-        (Color32::from_rgb(56, 148, 255), Color32::from_rgb(99, 102, 241))
+        (Color32::from_rgb(66, 153, 255), Color32::from_rgb(108, 102, 248))
     } else {
         (ACCENT_BLUE, ACCENT_INDIGO)
     };
 
-    // Rounded background with subtle horizontal gradient look
+    // Subtle outer glow on hover
+    if enabled && resp.hovered() {
+        painter.rect_filled(
+            rect.expand(2.5),
+            12.0,
+            Color32::from_rgba_unmultiplied(59, 130, 246, 42),
+        );
+    }
+
+    // Rounded base + smooth horizontal vertex-colored gradient inset
     painter.rect_filled(rect, 10.0, c_left);
-    let right_half = Rect::from_min_max(
-        Pos2::new(rect.center().x - rect.width() * 0.1, rect.top()),
-        rect.right_bottom(),
-    );
-    painter.rect_filled(
-        right_half,
-        egui::Rounding {
-            nw: 0.0,
-            sw: 0.0,
-            ne: 10.0,
-            se: 10.0,
-        },
-        Color32::from_rgba_unmultiplied(c_right.r(), c_right.g(), c_right.b(), 150),
-    );
-    // Crisp top specular glass bevel highlight
+    let inner = rect.shrink(1.0);
+    let mut grad = egui::Mesh::default();
+    grad.colored_vertex(inner.left_top(), c_left);
+    grad.colored_vertex(inner.right_top(), c_right);
+    grad.colored_vertex(inner.right_bottom(), c_right);
+    grad.colored_vertex(inner.left_bottom(), c_left);
+    grad.add_triangle(0, 1, 2);
+    grad.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(grad));
+
+    // Top inner specular highlight bar (glassy bevel feel)
+    if enabled {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 10.0, rect.top() + 1.0),
+                Pos2::new(rect.right() - 10.0, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 78)),
+        );
+    }
+
     painter.rect_stroke(
         rect,
         10.0,
         Stroke::new(
             1.0_f32,
             if resp.hovered() && enabled {
-                Color32::from_rgba_unmultiplied(191, 219, 254, 150)
+                Color32::from_rgba_unmultiplied(191, 219, 254, 155)
             } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 48)
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42)
             },
         ),
     );
@@ -206,12 +259,51 @@ pub fn gradient_cta_button(ui: &mut Ui, label: &str, size: Vec2, with_bolt: bool
     resp
 }
 
+/// Sleek frosted icon-only pill button (for poster overlays, HUD actions, copy buttons).
+pub fn icon_pill_button(
+    ui: &mut Ui,
+    size: Vec2,
+    tooltip: &str,
+    paint_icon: impl Fn(&egui::Painter, Rect, Color32),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter();
+    let bg = if resp.is_pointer_button_down_on() {
+        Color32::from_rgba_unmultiplied(59, 130, 246, 110)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(30, 41, 62, 235)
+    } else {
+        Color32::from_rgba_unmultiplied(10, 14, 24, 198)
+    };
+    let fg = if resp.hovered() {
+        Color32::WHITE
+    } else {
+        TEXT_SECONDARY
+    };
+    painter.rect_filled(rect, 7.0, bg);
+    painter.rect_stroke(
+        rect,
+        7.0,
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                Color32::from_rgba_unmultiplied(147, 197, 253, 120)
+            } else {
+                Color32::from_rgba_unmultiplied(148, 163, 184, 52)
+            },
+        ),
+    );
+    let icon_rect = rect.shrink(4.5);
+    paint_icon(painter, icon_rect, fg);
+    resp.on_hover_text(tooltip)
+}
+
 pub fn emerald_button(label: &str, min_size: Vec2) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).size(13.5).strong().color(Color32::WHITE))
         .fill(Color32::from_rgb(16, 155, 92))
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(110, 231, 183, 75),
+            Color32::from_rgba_unmultiplied(110, 231, 183, 80),
         ))
         .rounding(egui::Rounding::same(10.0))
         .min_size(min_size)
@@ -219,7 +311,7 @@ pub fn emerald_button(label: &str, min_size: Vec2) -> egui::Button<'_> {
 
 pub fn ghost_button(label: &str, min_size: Vec2) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).size(13.0).color(TEXT_PRIMARY))
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 11))
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .rounding(egui::Rounding::same(9.0))
         .min_size(min_size)
@@ -236,7 +328,7 @@ pub fn danger_button(label: &str, min_size: Vec2) -> egui::Button<'_> {
         .min_size(min_size)
 }
 
-/// iOS / macOS-style smooth pill toggle switch (replaces ugly default checkboxes!).
+/// iOS / macOS-style smooth pill toggle switch.
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     let desired = Vec2::new(42.0, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
@@ -259,7 +351,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
         Stroke::new(
             1.0_f32,
             if *on {
-                Color32::from_rgba_unmultiplied(147, 197, 253, 120)
+                Color32::from_rgba_unmultiplied(147, 197, 253, 125)
             } else {
                 BORDER_HIGHLIGHT
             },
@@ -286,7 +378,7 @@ pub fn setting_toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: &mut 
     toggle_resp.unwrap()
 }
 
-/// Apple-style recessed segmented control for crisp option switching (e.g., 30 / 60 / 120 / 144 Hz).
+/// Apple-style recessed segmented control for crisp option switching.
 pub fn segmented_u16(ui: &mut Ui, current: &mut u16, options: &[(u16, &str)]) -> bool {
     let mut changed = false;
     egui::Frame::none()
@@ -363,9 +455,8 @@ pub fn nav_item_vector(
         painter.rect_stroke(
             rect,
             10.0,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 70)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 72)),
         );
-        // Glowing left accent indicator bar
         let bar = Rect::from_min_size(
             Pos2::new(rect.left() + 3.0, rect.top() + 9.0),
             Vec2::new(3.0, rect.height() - 18.0),

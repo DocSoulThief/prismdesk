@@ -17,8 +17,8 @@ mod videotoolbox;
 use anyhow::Result;
 use clap::Parser;
 use devices::{
-    load_devices, probe_device_endpoints, save_devices, upsert_device, DeviceProbeStatus,
-    SavedDevice,
+    load_devices, load_thumbnail, probe_device_endpoints, save_devices, save_thumbnail_from_frame,
+    upsert_device, DeviceProbeStatus, SavedDevice,
 };
 use host_mgr::{HostServiceManager, HostUiConfig};
 use keymap::keycode_to_scancode;
@@ -265,6 +265,11 @@ struct PrismApp {
     auto_fit_applied: bool,
     scroll_accum_x: f32,
     scroll_accum_y: f32,
+    device_thumbs: HashMap<String, egui::TextureHandle>,
+    pending_thumb_updates: Arc<Mutex<Vec<(String, usize, usize, Vec<u8>)>>>,
+    active_thumb_key: Option<String>,
+    last_thumb_capture: Option<Instant>,
+    thumbs_loaded: bool,
 }
 
 impl PrismApp {
@@ -329,6 +334,8 @@ impl PrismApp {
 
         // Persist as a UU-style quick-connect device card
         let saved = self.form.to_saved();
+        self.active_thumb_key = Some(saved.thumb_key());
+        self.last_thumb_capture = None;
         upsert_device(&mut self.saved_devices, saved);
         self.sync_probe_targets();
 
@@ -435,6 +442,53 @@ impl PrismApp {
 
         if let Some(frame) = self.shared.latest_frame.lock().take() {
             gpu.video_renderer.upload_frame(&gpu.device, &gpu.queue, &frame);
+            if let Some(ref key) = self.active_thumb_key {
+                let due = self
+                    .last_thumb_capture
+                    .map(|t| t.elapsed() >= Duration::from_secs(15))
+                    .unwrap_or(true);
+                if due {
+                    self.last_thumb_capture = Some(Instant::now());
+                    let key_owned = key.clone();
+                    let pending = self.pending_thumb_updates.clone();
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        if let Some((w, h, rgba)) = save_thumbnail_from_frame(&key_owned, &frame) {
+                            pending.lock().push((key_owned, w, h, rgba));
+                            let _ = proxy.send_event(UserEvent::WakeRepaint);
+                        }
+                    });
+                }
+            }
+        }
+
+        // Load cached live desktop thumbnails once at startup & apply any freshly captured screenshots
+        if !self.thumbs_loaded {
+            self.thumbs_loaded = true;
+            for dev in &self.saved_devices {
+                let key = dev.thumb_key();
+                if let Some((w, h, rgba)) = load_thumbnail(&key) {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                    let tex = gpu.egui_ctx.load_texture(
+                        format!("thumb_{key}"),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.device_thumbs.insert(key, tex);
+                }
+            }
+        }
+        {
+            let updates: Vec<_> = self.pending_thumb_updates.lock().drain(..).collect();
+            for (key, w, h, rgba) in updates {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                let tex = gpu.egui_ctx.load_texture(
+                    format!("thumb_{key}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.device_thumbs.insert(key, tex);
+            }
         }
 
         let output = match gpu.surface.get_current_texture() {
@@ -518,6 +572,7 @@ impl PrismApp {
                 pairing_import_input: &mut self.pairing_import_input,
                 saved_devices: &self.saved_devices,
                 probe_snapshot: &probe_snapshot,
+                device_thumbs: &self.device_thumbs,
                 host_cfg: &mut self.host_cfg,
                 host_mgr: &self.host_mgr,
                 conn_state: &conn_state,
@@ -730,7 +785,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.6.0 · 4:4:4 原画远程控制")
+            .with_title("PrismDesk v0.7.0 · 4:4:4 原画远程控制")
             .with_inner_size(LogicalSize::new(1240.0, 760.0))
             .with_visible(!self.args.minimized);
         let window = Arc::new(
@@ -1117,6 +1172,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Restore existing window (even if hidden in Windows system tray!)
             for title in [
+                "PrismDesk v0.7.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.6.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.5.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.4.0 · 4:4:4 原画远程控制\0",
@@ -1259,6 +1315,11 @@ fn main() -> Result<()> {
         auto_fit_applied: false,
         scroll_accum_x: 0.0,
         scroll_accum_y: 0.0,
+        device_thumbs: HashMap::new(),
+        pending_thumb_updates: Arc::new(Mutex::new(Vec::new())),
+        active_thumb_key: None,
+        last_thumb_capture: None,
+        thumbs_loaded: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
