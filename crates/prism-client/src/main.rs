@@ -7,24 +7,32 @@ mod host_mgr;
 mod keymap;
 mod network;
 mod renderer;
+mod theme;
+mod ui;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 
 use anyhow::Result;
 use clap::Parser;
-use devices::{load_devices, save_devices, upsert_device, SavedDevice};
+use devices::{
+    load_devices, probe_device_endpoints, save_devices, upsert_device, DeviceProbeStatus,
+    SavedDevice,
+};
 use host_mgr::{HostServiceManager, HostUiConfig};
 use keymap::keycode_to_scancode;
 use network::{start_session, ConnectParams, ConnectionState, SharedSessionState};
+use parking_lot::Mutex;
 use prism_net::ConnectTarget;
 use prism_proto::{
-    format_peer_id, parse_peer_id, ControlMessage, CursorShapeKind, InputEvent, MouseButton,
-    StreamConfig, VideoCodec,
+    parse_peer_id, ControlMessage, CursorShapeKind, InputEvent, MouseButton, StreamConfig,
+    VideoCodec,
 };
 use renderer::{VideoRenderer, VideoViewport};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use winit::application::ApplicationHandler;
@@ -83,12 +91,20 @@ enum ConnectMode {
     DirectIp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Devices,
+    Host,
+    Settings,
+}
+
 struct UiForm {
     mode: ConnectMode,
     device_nickname: String,
     server_addr: String,
     peer_id: String,
     direct_addr: String,
+    backup_addr: String,
     password: String,
     force_relay: bool,
     codec: VideoCodec,
@@ -100,6 +116,7 @@ struct UiForm {
     fullscreen: bool,
     swap_cmd_ctrl: bool,
     privacy_screen: bool,
+    auto_reconnect: bool,
     selected_monitor: u32,
     error_banner: Option<String>,
 }
@@ -130,6 +147,7 @@ impl UiForm {
             server_addr: args.server.clone(),
             peer_id: args.id.clone(),
             direct_addr,
+            backup_addr: String::new(),
             password: args.password.clone(),
             force_relay: args.force_relay,
             codec,
@@ -141,6 +159,7 @@ impl UiForm {
             fullscreen: false,
             swap_cmd_ctrl: cfg!(target_os = "macos"),
             privacy_screen: false,
+            auto_reconnect: true,
             selected_monitor: 0,
             error_banner: None,
         }
@@ -154,6 +173,7 @@ impl UiForm {
             ConnectMode::PublicPeerId
         };
         self.direct_addr = d.direct_addr.clone();
+        self.backup_addr = d.backup_addr.clone();
         self.server_addr = d.server_addr.clone();
         self.peer_id = d.peer_id.clone();
         self.password = d.password.clone();
@@ -177,6 +197,7 @@ impl UiForm {
             name,
             is_direct: self.mode == ConnectMode::DirectIp,
             direct_addr: self.direct_addr.trim().to_string(),
+            backup_addr: self.backup_addr.trim().to_string(),
             server_addr: self.server_addr.trim().to_string(),
             peer_id: self.peer_id.trim().to_string(),
             password: self.password.clone(),
@@ -213,21 +234,51 @@ struct GpuState {
 struct PrismApp {
     args: CliArgs,
     form: UiForm,
+    active_tab: NavTab,
+    show_add_device: bool,
+    show_pairing_import: bool,
+    show_host_logs: bool,
+    pairing_import_input: String,
     saved_devices: Vec<SavedDevice>,
+    probe_devices_shared: Arc<Mutex<Vec<SavedDevice>>>,
+    probe_results: Arc<Mutex<HashMap<String, DeviceProbeStatus>>>,
     host_cfg: HostUiConfig,
     host_mgr: HostServiceManager,
     shared: Arc<SharedSessionState>,
     proxy: EventLoopProxy<UserEvent>,
     gpu: Option<GpuState>,
     auto_connected: bool,
+    was_connected: bool,
+    user_disconnected: bool,
+    reconnect_attempts: u8,
+    last_reconnect_try: Option<Instant>,
 }
 
 impl PrismApp {
+    fn sync_probe_targets(&self) {
+        *self.probe_devices_shared.lock() = self.saved_devices.clone();
+    }
+
     fn trigger_connect(&mut self) {
         self.form.error_banner = None;
+        self.user_disconnected = false;
         let (target, peer_id) = match self.form.mode {
             ConnectMode::DirectIp => {
-                let addr: SocketAddr = match self.form.direct_addr.trim().parse() {
+                // Multi-address smart route selection: if probe already knows a faster online route, use it!
+                let key = self.form.direct_addr.trim().to_string();
+                let probed_best = self
+                    .probe_results
+                    .lock()
+                    .get(&key)
+                    .and_then(|s| s.best_addr.clone());
+                let chosen_str = probed_best.unwrap_or_else(|| {
+                    if !self.form.direct_addr.trim().is_empty() {
+                        self.form.direct_addr.trim().to_string()
+                    } else {
+                        self.form.backup_addr.trim().to_string()
+                    }
+                });
+                let addr: SocketAddr = match chosen_str.parse() {
                     Ok(a) => a,
                     Err(_) => {
                         self.form.error_banner = Some(
@@ -266,6 +317,7 @@ impl PrismApp {
         // Persist as a UU-style quick-connect device card
         let saved = self.form.to_saved();
         upsert_device(&mut self.saved_devices, saved);
+        self.sync_probe_targets();
 
         let params = ConnectParams {
             target,
@@ -370,809 +422,57 @@ impl PrismApp {
         let toast = self.shared.active_toast();
         let mut is_muted = self.shared.audio_muted.load(Ordering::Relaxed);
 
-        let mut action_connect = false;
-        let mut action_disconnect = false;
-        let mut action_apply_stream = false;
-        let mut action_keyframe = false;
-        let mut action_toggle_rel = None;
-        let mut action_toggle_fs = false;
-        let mut action_start_host = false;
-        let mut action_stop_host = false;
-        let mut action_open_firewall = false;
-        let mut action_install_service = false;
-        let mut action_refresh_ips = false;
-        let mut action_save_host_cfg = false;
-        let mut action_switch_monitor: Option<u32> = None;
-        let mut action_set_res: Option<(u32, u32, u32)> = None;
-        let mut action_set_privacy: Option<bool> = None;
-        let mut action_set_muted: Option<bool> = None;
-        let mut action_combo: Option<u8> = None;
-        let mut action_connect_card: Option<usize> = None;
-        let mut action_delete_card: Option<usize> = None;
-
         self.host_mgr.refresh_status();
 
-        let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
-            match &conn_state {
-                ConnectionState::Connected {
-                    host_name,
-                    transport,
-                    screen_width,
-                    screen_height,
-                    active_codec,
-                    available_codecs,
-                    monitors,
-                    audio_available,
-                } => {
-                    if self.form.show_hud {
-                        egui::TopBottomPanel::top("prism_hud")
-                            .frame(
-                                egui::Frame::none()
-                                    .fill(egui::Color32::from_rgba_unmultiplied(15, 18, 26, 230))
-                                    .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
-                            )
-                            .show(ctx, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(format!("PrismDesk · {host_name}"));
-                                    ui.separator();
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(90, 225, 145),
-                                        format!("{transport}"),
-                                    );
-                                    ui.separator();
-                                    ui.label(format!("{screen_width}x{screen_height}"));
-                                    ui.label(format!(
-                                        "FPS {:.0}/{:.0}",
-                                        stats.decode_fps, stats.host_fps
-                                    ));
-                                    ui.label(format!(
-                                        "{:.1} Mbps",
-                                        stats.bitrate_kbps as f32 / 1000.0
-                                    ));
-                                    ui.label(format!(
-                                        "RTT {:.1}ms · 编码 {:.1}ms",
-                                        stats.rtt_ms, stats.encode_ms
-                                    ));
-                                    ui.separator();
-
-                                    egui::ComboBox::from_id_salt("hud_fps")
-                                        .width(72.0)
-                                        .selected_text(format!("{} FPS", self.form.target_fps))
-                                        .show_ui(ui, |ui| {
-                                            for fps in [30u16, 60, 120, 144] {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.form.target_fps,
-                                                        fps,
-                                                        format!("{fps} FPS"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    action_apply_stream = true;
-                                                }
-                                            }
-                                        });
-
-                                    egui::ComboBox::from_id_salt("hud_codec")
-                                        .selected_text(active_codec.display_name())
-                                        .show_ui(ui, |ui| {
-                                            for &c in available_codecs {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.form.codec,
-                                                        c,
-                                                        c.display_name(),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    action_apply_stream = true;
-                                                }
-                                            }
-                                        });
-
-                                    if self.form.codec != VideoCodec::LosslessRgbTile
-                                        && ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut self.form.bitrate_mbps,
-                                                    4..=100,
-                                                )
-                                                .suffix(" Mbps"),
-                                            )
-                                            .drag_stopped()
-                                    {
-                                        action_apply_stream = true;
-                                    }
-
-                                    // Multi-monitor selector
-                                    if monitors.len() > 1 {
-                                        egui::ComboBox::from_id_salt("hud_monitor")
-                                            .selected_text(format!(
-                                                "屏幕 {}",
-                                                self.form.selected_monitor + 1
-                                            ))
-                                            .show_ui(ui, |ui| {
-                                                for m in monitors {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut self.form.selected_monitor,
-                                                            m.index,
-                                                            &m.name,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        action_switch_monitor = Some(m.index);
-                                                    }
-                                                }
-                                            });
-                                    }
-
-                                    // Adaptive Resolution Menu (Mac 16:10 / 2K / 1080p)
-                                    ui.menu_button("分辨率", |ui| {
-                                        if ui.button("还原主机原分辨率").clicked() {
-                                            action_set_res = Some((0, 0, 0));
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        for (label, w, h, hz) in [
-                                            ("2560x1600 (Mac 16:10)", 2560, 1600, 60),
-                                            ("1920x1200 (Mac 16:10)", 1920, 1200, 60),
-                                            ("2560x1440 (2K QHD)", 2560, 1440, 60),
-                                            ("1920x1080 (FHD)", 1920, 1080, 60),
-                                        ] {
-                                            if ui.button(label).clicked() {
-                                                action_set_res = Some((w, h, hz));
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    });
-
-                                    // Quick Windows shortcut combos
-                                    ui.menu_button("快捷键", |ui| {
-                                        if ui.button("Win + D (显示桌面)").clicked() {
-                                            action_combo = Some(1);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Ctrl+Shift+Esc (任务管理器)").clicked() {
-                                            action_combo = Some(2);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Alt + Tab (切换窗口)").clicked() {
-                                            action_combo = Some(3);
-                                            ui.close_menu();
-                                        }
-                                    });
-
-                                    // Audio Mute/Unmute
-                                    if *audio_available {
-                                        let label = if is_muted { "🔇 静音" } else { "🔊 音频" };
-                                        if ui.button(label).clicked() {
-                                            is_muted = !is_muted;
-                                            action_set_muted = Some(is_muted);
-                                        }
-                                    }
-
-                                    // Privacy curtain toggle
-                                    let mut priv_on = self.form.privacy_screen;
-                                    if ui.checkbox(&mut priv_on, "隐私黑屏").changed() {
-                                        self.form.privacy_screen = priv_on;
-                                        action_set_privacy = Some(priv_on);
-                                    }
-
-                                    ui.checkbox(
-                                        &mut gpu.video_renderer.nearest_sampling,
-                                        "点对点",
-                                    );
-                                    ui.checkbox(&mut self.form.swap_cmd_ctrl, "⌘↔Ctrl");
-
-                                    let mut rel = self.form.relative_mouse;
-                                    if ui.checkbox(&mut rel, "相对鼠(F10)").changed() {
-                                        action_toggle_rel = Some(rel);
-                                    }
-
-                                    if ui.button("全屏(F11)").clicked() {
-                                        action_toggle_fs = true;
-                                    }
-                                    if ui.button("IDR").clicked() {
-                                        action_keyframe = true;
-                                    }
-                                    if ui.button("隐藏(F9)").clicked() {
-                                        self.form.show_hud = false;
-                                    }
-                                    if ui
-                                        .button(
-                                            egui::RichText::new("断开")
-                                                .color(egui::Color32::from_rgb(255, 110, 110)),
-                                        )
-                                        .clicked()
-                                    {
-                                        action_disconnect = true;
-                                    }
-                                });
-                            });
-                    } else {
-                        egui::Area::new(egui::Id::new("hud_restore_btn"))
-                            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
-                            .show(ctx, |ui| {
-                                if ui.small_button("HUD (F9)").clicked() {
-                                    self.form.show_hud = true;
-                                }
-                            });
-                    }
-
-                    // Toast banner (e.g., drag-and-drop file transfer progress/completion)
-                    if let Some(ref msg) = toast {
-                        egui::Area::new(egui::Id::new("prism_toast"))
-                            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
-                            .show(ctx, |ui| {
-                                egui::Frame::none()
-                                    .fill(egui::Color32::from_rgba_unmultiplied(20, 26, 38, 235))
-                                    .rounding(egui::Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::symmetric(16.0, 8.0))
-                                    .show(ui, |ui| {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(110, 230, 175),
-                                            msg,
-                                        );
-                                    });
-                            });
-                    }
-                }
-                _ => {
-                    egui::CentralPanel::default()
-                        .frame(
-                            egui::Frame::none()
-                                .fill(egui::Color32::from_rgb(14, 17, 24))
-                                .inner_margin(egui::Margin::same(22.0)),
-                        )
-                        .show(ctx, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.heading(
-                                    egui::RichText::new("PrismDesk v0.3.0 · 零拷贝高刷 4:4:4 远程控制")
-                                        .size(26.0)
-                                        .color(egui::Color32::WHITE),
-                                );
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Apple VideoToolbox 免FFmpeg硬解 · WASAPI 无损音频 · 剪贴板/拖拽传文件 · IPv6 直连 & QUIC 加密穿透",
-                                    )
-                                    .color(egui::Color32::from_rgb(150, 168, 195)),
-                                );
-                                ui.add_space(14.0);
-                            });
-
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                // === UU-Remote Style Saved Device Cards ===
-                                if !self.saved_devices.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("我的设备列表（点击一键秒连）")
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(200, 215, 235)),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for (idx, dev) in self.saved_devices.iter().enumerate() {
-                                            egui::Frame::group(ui.style())
-                                                .fill(egui::Color32::from_rgb(26, 32, 46))
-                                                .rounding(egui::Rounding::same(10.0))
-                                                .inner_margin(egui::Margin::same(12.0))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width(220.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.strong(
-                                                            egui::RichText::new(&dev.name)
-                                                                .color(egui::Color32::WHITE),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if ui.small_button("×").clicked() {
-                                                                    action_delete_card = Some(idx);
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                    let subtitle = if dev.is_direct {
-                                                        dev.direct_addr.clone()
-                                                    } else {
-                                                        format!("ID: {}", dev.peer_id)
-                                                    };
-                                                    ui.small(
-                                                        egui::RichText::new(subtitle).color(
-                                                            egui::Color32::from_rgb(145, 165, 195),
-                                                        ),
-                                                    );
-                                                    ui.small(
-                                                        egui::RichText::new(
-                                                            dev.codec.display_name(),
-                                                        )
-                                                        .color(egui::Color32::from_rgb(
-                                                            100, 215, 165,
-                                                        )),
-                                                    );
-                                                    ui.add_space(6.0);
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                egui::RichText::new("一键连接")
-                                                                    .color(egui::Color32::WHITE),
-                                                            )
-                                                            .fill(egui::Color32::from_rgb(
-                                                                45, 110, 225,
-                                                            )),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        action_connect_card = Some(idx);
-                                                    }
-                                                });
-                                        }
-                                    });
-                                    ui.add_space(14.0);
-                                }
-
-                                ui.columns(2, |cols| {
-                                    // === 左栏：本机被控端 (Windows 原画主机) ===
-                                    egui::Frame::group(cols[0].style())
-                                        .fill(egui::Color32::from_rgb(22, 26, 36))
-                                        .rounding(egui::Rounding::same(12.0))
-                                        .inner_margin(egui::Margin::same(16.0))
-                                        .show(&mut cols[0], |ui| {
-                                            ui.set_min_height(430.0);
-                                            ui.heading(
-                                                egui::RichText::new("允许被控制（本机主机）")
-                                                    .size(17.0)
-                                                    .color(egui::Color32::WHITE),
-                                            );
-                                            ui.separator();
-
-                                            if cfg!(windows) {
-                                                let id_display =
-                                                    format_peer_id(self.host_cfg.peer_id);
-                                                ui.horizontal(|ui| {
-                                                    ui.label("设备 ID:");
-                                                    ui.strong(
-                                                        egui::RichText::new(&id_display)
-                                                            .size(21.0)
-                                                            .monospace()
-                                                            .color(egui::Color32::from_rgb(
-                                                                100, 225, 175,
-                                                            )),
-                                                    );
-                                                    if ui.small_button("复制").clicked() {
-                                                        ui.output_mut(|o| {
-                                                            o.copied_text = id_display.clone()
-                                                        });
-                                                    }
-                                                });
-
-                                                ui.add_space(5.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.label("固定共享密码:");
-                                                    let resp = ui.add_enabled(
-                                                        !self.host_mgr.running,
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.host_cfg.password,
-                                                        )
-                                                        .desired_width(135.0),
-                                                    );
-                                                    if resp.changed() {
-                                                        action_save_host_cfg = true;
-                                                    }
-                                                    if ui.small_button("复制").clicked() {
-                                                        ui.output_mut(|o| {
-                                                            o.copied_text =
-                                                                self.host_cfg.password.clone()
-                                                        });
-                                                    }
-                                                });
-
-                                                ui.add_space(5.0);
-                                                if let Some(ref ts_ip) = self.host_mgr.tailscale_ip {
-                                                    let ts_ep = format!(
-                                                        "{}:{}",
-                                                        ts_ip, self.host_cfg.bind_port
-                                                    );
-                                                    ui.horizontal(|ui| {
-                                                        ui.colored_label(
-                                                            egui::Color32::from_rgb(90, 235, 165),
-                                                            "Tailscale 异地直连:",
-                                                        );
-                                                        ui.strong(
-                                                            egui::RichText::new(&ts_ep)
-                                                                .monospace()
-                                                                .color(egui::Color32::from_rgb(
-                                                                    120, 245, 185,
-                                                                )),
-                                                        );
-                                                        if ui.small_button("复制").clicked() {
-                                                            ui.output_mut(|o| {
-                                                                o.copied_text = ts_ep.clone()
-                                                            });
-                                                        }
-                                                    });
-                                                } else {
-                                                    ui.horizontal(|ui| {
-                                                        ui.weak("Tailscale 异地直连: 未检测到 (登录 Tailscale 后点刷新)");
-                                                        if ui.small_button("刷新IP").clicked() {
-                                                            action_refresh_ips = true;
-                                                        }
-                                                    });
-                                                }
-
-                                                let primary_lan = self
-                                                    .host_mgr
-                                                    .lan_ips
-                                                    .first()
-                                                    .cloned()
-                                                    .unwrap_or_else(|| "127.0.0.1".into());
-                                                let lan_ep = format!(
-                                                    "{}:{}",
-                                                    primary_lan, self.host_cfg.bind_port
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.label("局域网 IPv4:");
-                                                    ui.monospace(&lan_ep);
-                                                    if ui.small_button("复制").clicked() {
-                                                        ui.output_mut(|o| {
-                                                            o.copied_text = lan_ep.clone()
-                                                        });
-                                                    }
-                                                });
-
-                                                if let Some(ref v6) = self.host_mgr.ipv6_addr {
-                                                    let v6_ep = format!(
-                                                        "[{}]:{}",
-                                                        v6, self.host_cfg.bind_port
-                                                    );
-                                                    ui.horizontal(|ui| {
-                                                        ui.label("公网 IPv6:");
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&v6_ep)
-                                                                    .monospace()
-                                                                    .size(11.0),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        if ui.small_button("复制").clicked() {
-                                                            ui.output_mut(|o| {
-                                                                o.copied_text = v6_ep.clone()
-                                                            });
-                                                        }
-                                                    });
-                                                }
-
-                                                ui.add_space(6.0);
-                                                ui.add_enabled_ui(!self.host_mgr.running, |ui| {
-                                                    if ui
-                                                        .checkbox(
-                                                            &mut self.host_cfg.auto_start_host,
-                                                            "打开 PrismDesk 时自动启动被控服务",
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        action_save_host_cfg = true;
-                                                    }
-                                                    if ui
-                                                        .checkbox(
-                                                            &mut self.host_cfg.run_local_server,
-                                                            "内置信令/中继服 (UDP 19444)",
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        action_save_host_cfg = true;
-                                                    }
-                                                    if !self.host_cfg.run_local_server {
-                                                        ui.horizontal(|ui| {
-                                                            ui.label("公网信令服:");
-                                                            ui.add(
-                                                                egui::TextEdit::singleline(
-                                                                    &mut self.host_cfg.server_addr,
-                                                                )
-                                                                .hint_text("1.2.3.4:19444"),
-                                                            );
-                                                        });
-                                                    }
-                                                    ui.horizontal(|ui| {
-                                                        ui.checkbox(
-                                                            &mut self.host_cfg.view_only,
-                                                            "仅观看",
-                                                        );
-                                                        ui.checkbox(
-                                                            &mut self.host_cfg.test_pattern,
-                                                            "4:4:4 测试图",
-                                                        );
-                                                    });
-                                                });
-
-                                                ui.add_space(10.0);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    if !self.host_mgr.running {
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new(
-                                                                        "启动原画被控服务",
-                                                                    )
-                                                                    .size(15.0)
-                                                                    .color(egui::Color32::WHITE),
-                                                                )
-                                                                .fill(egui::Color32::from_rgb(
-                                                                    35, 138, 95,
-                                                                ))
-                                                                .min_size(egui::vec2(155.0, 34.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action_start_host = true;
-                                                        }
-                                                    } else if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                egui::RichText::new("停止被控服务")
-                                                                    .size(15.0)
-                                                                    .color(egui::Color32::WHITE),
-                                                            )
-                                                            .fill(egui::Color32::from_rgb(
-                                                                185, 55, 55,
-                                                            ))
-                                                            .min_size(egui::vec2(135.0, 34.0)),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        action_stop_host = true;
-                                                    }
-
-                                                    if ui.button("放行防火墙").clicked() {
-                                                        action_open_firewall = true;
-                                                    }
-                                                    if ui
-                                                        .button("注册高权限服务(UAC/锁屏)")
-                                                        .clicked()
-                                                    {
-                                                        action_install_service = true;
-                                                    }
-                                                });
-
-                                                ui.add_space(6.0);
-                                                let status_color = if self.host_mgr.running {
-                                                    egui::Color32::from_rgb(90, 225, 145)
-                                                } else {
-                                                    egui::Color32::from_rgb(160, 170, 185)
-                                                };
-                                                ui.colored_label(
-                                                    status_color,
-                                                    format!("状态: {}", self.host_mgr.status_text),
-                                                );
-
-                                                egui::Frame::dark_canvas(ui.style())
-                                                    .inner_margin(egui::Margin::same(8.0))
-                                                    .show(ui, |ui| {
-                                                        egui::ScrollArea::vertical()
-                                                            .id_salt("host_logs")
-                                                            .max_height(110.0)
-                                                            .stick_to_bottom(true)
-                                                            .show(ui, |ui| {
-                                                                let logs =
-                                                                    self.host_mgr.logs.lock();
-                                                                if logs.is_empty() {
-                                                                    ui.weak("支持 RTX 4:4:4 硬编、WASAPI 无损音频、剪贴板同步与文件接收。");
-                                                                } else {
-                                                                    for line in logs.iter() {
-                                                                        ui.label(
-                                                                            egui::RichText::new(
-                                                                                line,
-                                                                            )
-                                                                            .monospace()
-                                                                            .size(11.0),
-                                                                        );
-                                                                    }
-                                                                }
-                                                            });
-                                                    });
-                                            } else {
-                                                ui.add_space(14.0);
-                                                ui.label(
-                                                    "当前运行在 macOS / Linux 原生控制端模式。",
-                                                );
-                                                ui.add_space(8.0);
-                                                ui.colored_label(
-                                                    egui::Color32::from_rgb(100, 225, 175),
-                                                    "• 已启用 Apple VideoToolbox 硬件解码（免装 FFmpeg）",
-                                                );
-                                                ui.label(
-                                                    "• 支持 Retina 点对点渲染与 ⌘↔Ctrl 键位映射",
-                                                );
-                                                ui.label("• 支持主机音频回传、双向剪贴板同步");
-                                                ui.label(
-                                                    "• 连接后直接把 Finder 文件拖进窗口即可传到 Windows 桌面",
-                                                );
-                                                ui.label(
-                                                    "• 支持 IPv4 局域网、公网 IPv6 直连与中继穿透",
-                                                );
-                                            }
-                                        });
-
-                                    // === 右栏：控制远程桌面 (跨平台主控端) ===
-                                    egui::Frame::group(cols[1].style())
-                                        .fill(egui::Color32::from_rgb(22, 26, 36))
-                                        .rounding(egui::Rounding::same(12.0))
-                                        .inner_margin(egui::Margin::same(16.0))
-                                        .show(&mut cols[1], |ui| {
-                                            ui.set_min_height(430.0);
-                                            ui.heading(
-                                                egui::RichText::new("控制远程桌面（4:4:4 主控端）")
-                                                    .size(17.0)
-                                                    .color(egui::Color32::WHITE),
-                                            );
-                                            ui.separator();
-
-                                            ui.horizontal(|ui| {
-                                                ui.selectable_value(
-                                                    &mut self.form.mode,
-                                                    ConnectMode::DirectIp,
-                                                    "直连 IPv4 / IPv6",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut self.form.mode,
-                                                    ConnectMode::PublicPeerId,
-                                                    "公网设备 ID (P2P / 中继)",
-                                                );
-                                            });
-                                            ui.add_space(6.0);
-
-                                            egui::Grid::new("connect_grid")
-                                                .num_columns(2)
-                                                .spacing([12.0, 9.0])
-                                                .show(ui, |ui| {
-                                                    ui.label("设备备注名:");
-                                                    ui.text_edit_singleline(
-                                                        &mut self.form.device_nickname,
-                                                    );
-                                                    ui.end_row();
-
-                                                    match self.form.mode {
-                                                        ConnectMode::PublicPeerId => {
-                                                            ui.label("信令/中继服务器:");
-                                                            ui.text_edit_singleline(
-                                                                &mut self.form.server_addr,
-                                                            );
-                                                            ui.end_row();
-
-                                                            ui.label("目标设备 ID:");
-                                                            ui.text_edit_singleline(
-                                                                &mut self.form.peer_id,
-                                                            );
-                                                            ui.end_row();
-                                                        }
-                                                        ConnectMode::DirectIp => {
-                                                            ui.label("主机 IP:端口:");
-                                                            ui.text_edit_singleline(
-                                                                &mut self.form.direct_addr,
-                                                            );
-                                                            ui.end_row();
-                                                        }
-                                                    }
-
-                                                    ui.label("连接密码:");
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.form.password,
-                                                        )
-                                                        .password(true),
-                                                    );
-                                                    ui.end_row();
-
-                                                    ui.label("原画编码模式:");
-                                                    egui::ComboBox::from_id_salt("init_codec")
-                                                        .selected_text(
-                                                            self.form.codec.display_name(),
-                                                        )
-                                                        .show_ui(ui, |ui| {
-                                                            for c in [
-                                                                VideoCodec::HevcHardware,
-                                                                VideoCodec::Hevc444,
-                                                                VideoCodec::H264_444,
-                                                                VideoCodec::LosslessRgbTile,
-                                                            ] {
-                                                                ui.selectable_value(
-                                                                    &mut self.form.codec,
-                                                                    c,
-                                                                    c.display_name(),
-                                                                );
-                                                            }
-                                                        });
-                                                    ui.end_row();
-
-                                                    ui.label("目标码率 (Mbps):");
-                                                    ui.add(egui::Slider::new(
-                                                        &mut self.form.bitrate_mbps,
-                                                        4..=100,
-                                                    ));
-                                                    ui.end_row();
-
-                                                    ui.label("目标帧率 (FPS):");
-                                                    ui.horizontal(|ui| {
-                                                        for fps in [30u16, 60, 120, 144] {
-                                                            ui.selectable_value(
-                                                                &mut self.form.target_fps,
-                                                                fps,
-                                                                format!("{fps}"),
-                                                            );
-                                                        }
-                                                    });
-                                                    ui.end_row();
-                                                });
-
-                                            ui.add_space(6.0);
-                                            ui.checkbox(
-                                                &mut self.form.swap_cmd_ctrl,
-                                                "Mac 键位适配 (⌘ Command ↔ Ctrl)",
-                                            );
-                                            if self.form.mode == ConnectMode::PublicPeerId {
-                                                ui.checkbox(
-                                                    &mut self.form.force_relay,
-                                                    "强制使用加密中继模式（跳过 P2P 打洞）",
-                                                );
-                                            }
-
-                                            ui.add_space(12.0);
-                                            let is_connecting = matches!(
-                                                conn_state,
-                                                ConnectionState::Connecting(_)
-                                            );
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !is_connecting,
-                                                        egui::Button::new(
-                                                            egui::RichText::new("连接原画桌面")
-                                                                .size(16.0)
-                                                                .color(egui::Color32::WHITE),
-                                                        )
-                                                        .fill(egui::Color32::from_rgb(
-                                                            45, 110, 225,
-                                                        ))
-                                                        .min_size(egui::vec2(170.0, 38.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action_connect = true;
-                                                }
-                                                if is_connecting {
-                                                    ui.spinner();
-                                                    if let ConnectionState::Connecting(ref s) =
-                                                        conn_state
-                                                    {
-                                                        ui.label(s);
-                                                    }
-                                                }
-                                            });
-
-                                            if let Some(ref err) = self.form.error_banner {
-                                                ui.add_space(8.0);
-                                                ui.colored_label(
-                                                    egui::Color32::from_rgb(255, 110, 110),
-                                                    err,
-                                                );
-                                            } else if let ConnectionState::Error(ref err) =
-                                                conn_state
-                                            {
-                                                ui.add_space(8.0);
-                                                ui.colored_label(
-                                                    egui::Color32::from_rgb(255, 110, 110),
-                                                    format!("连接失败: {err}"),
-                                                );
-                                            }
-                                        });
-                                });
-                            });
-                        });
-                }
+        // Track connection drops for automatic reconnect
+        if matches!(conn_state, ConnectionState::Connected { .. }) {
+            self.was_connected = true;
+            self.reconnect_attempts = 0;
+            self.last_reconnect_try = None;
+        }
+        let mut auto_reconnect_now = false;
+        let reconnecting_attempt = if self.was_connected
+            && !self.user_disconnected
+            && self.form.auto_reconnect
+            && matches!(conn_state, ConnectionState::Error(_))
+            && self.reconnect_attempts < 5
+        {
+            let due = self
+                .last_reconnect_try
+                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(true);
+            if due {
+                self.reconnect_attempts += 1;
+                self.last_reconnect_try = Some(Instant::now());
+                auto_reconnect_now = true;
             }
+            Some(self.reconnect_attempts)
+        } else {
+            None
+        };
+
+        let probe_snapshot = self.probe_results.lock().clone();
+        let mut act = ui::UiActions::default();
+
+        let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
+            let mut view = ui::UiViewState {
+                form: &mut self.form,
+                active_tab: &mut self.active_tab,
+                show_add_device: &mut self.show_add_device,
+                show_pairing_import: &mut self.show_pairing_import,
+                show_host_logs: &mut self.show_host_logs,
+                pairing_import_input: &mut self.pairing_import_input,
+                saved_devices: &self.saved_devices,
+                probe_snapshot: &probe_snapshot,
+                host_cfg: &mut self.host_cfg,
+                host_mgr: &self.host_mgr,
+                conn_state: &conn_state,
+                stats: &stats,
+                toast: toast.as_deref(),
+                is_muted: &mut is_muted,
+                reconnecting_attempt,
+            };
+            act = ui::render_ui(ctx, &mut view);
         });
 
         gpu.egui_state
@@ -1237,22 +537,52 @@ impl PrismApp {
         output.present();
 
         // Execute deferred UI actions
-        if let Some(idx) = action_delete_card {
+        if let Some(msg) = act.toast_msg {
+            self.shared.set_toast(msg);
+        }
+        if let Some(dev) = act.import_device {
+            self.form.apply_saved(&dev);
+            upsert_device(&mut self.saved_devices, dev);
+            self.sync_probe_targets();
+        }
+        if act.save_card_only {
+            let saved = self.form.to_saved();
+            upsert_device(&mut self.saved_devices, saved);
+            self.sync_probe_targets();
+            self.shared.set_toast("设备卡片已保存");
+        }
+        if let Some(idx) = act.edit_card {
+            if let Some(dev) = self.saved_devices.get(idx).cloned() {
+                self.form.apply_saved(&dev);
+                self.show_add_device = true;
+                self.show_pairing_import = false;
+            }
+        }
+        if let Some(idx) = act.delete_card {
             if idx < self.saved_devices.len() {
                 self.saved_devices.remove(idx);
                 save_devices(&self.saved_devices);
+                self.sync_probe_targets();
             }
         }
-        if let Some(idx) = action_connect_card {
+        if let Some(idx) = act.connect_card {
             if let Some(dev) = self.saved_devices.get(idx).cloned() {
                 self.form.apply_saved(&dev);
-                action_connect = true;
+                act.connect = true;
             }
         }
-        if action_connect {
+        if act.cancel_reconnect {
+            self.was_connected = false;
+            self.user_disconnected = true;
+            self.reconnect_attempts = 0;
+        }
+        if act.connect || auto_reconnect_now {
             self.trigger_connect();
         }
-        if action_disconnect {
+        if act.disconnect {
+            self.user_disconnected = true;
+            self.was_connected = false;
+            self.reconnect_attempts = 0;
             self.toggle_relative_mouse(false);
             self.form.privacy_screen = false;
             self.shared.disconnect();
@@ -1260,85 +590,85 @@ impl PrismApp {
                 g.video_renderer.has_frame = false;
             }
         }
-        if action_apply_stream {
+        if act.apply_stream {
             self.shared
                 .send_control(ControlMessage::SetStreamConfig(self.form.stream_config()));
         }
-        if action_keyframe {
+        if act.keyframe {
             self.shared.send_control(ControlMessage::RequestKeyFrame);
         }
-        if let Some(rel) = action_toggle_rel {
+        if let Some(rel) = act.toggle_rel {
             self.toggle_relative_mouse(rel);
         }
-        if action_toggle_fs {
+        if act.toggle_fs {
             self.toggle_fullscreen();
         }
-        if let Some(mon) = action_switch_monitor {
+        if let Some(mon) = act.switch_monitor {
             self.shared
                 .send_control(ControlMessage::SwitchMonitor { monitor_index: mon });
         }
-        if let Some((w, h, hz)) = action_set_res {
+        if let Some((w, h, hz)) = act.set_res {
             self.shared.send_control(ControlMessage::SetDisplayMode {
                 width: w,
                 height: h,
                 refresh_hz: hz,
             });
         }
-        if let Some(priv_on) = action_set_privacy {
+        if let Some(priv_on) = act.set_privacy {
             self.shared
                 .send_control(ControlMessage::SetPrivacyScreen { enabled: priv_on });
         }
-        if let Some(muted) = action_set_muted {
+        if let Some(muted) = act.set_muted {
             self.shared.set_audio_muted(muted);
         }
-        if let Some(combo) = action_combo {
+        if let Some(combo) = act.combo {
             match combo {
                 // Win + D
                 1 => self.send_combo(&[(0x5B, true), (0x20, false)]),
-                // Ctrl + Shift + Esc
-                2 => self.send_combo(&[(0x1D, false), (0x2A, false), (0x01, false)]),
                 // Alt + Tab
-                3 => self.send_combo(&[(0x38, false), (0x0F, false)]),
+                2 => self.send_combo(&[(0x38, false), (0x0F, false)]),
+                // Ctrl + Shift + Esc
+                3 => self.send_combo(&[(0x1D, false), (0x2A, false), (0x01, false)]),
                 _ => {}
             }
         }
-        if action_save_host_cfg {
+        if act.save_host_cfg {
             self.host_cfg.save();
         }
-        if action_refresh_ips {
+        if act.refresh_ips {
             self.host_mgr.refresh_network_addrs();
         }
-        if action_start_host {
+        if act.start_host {
             self.host_mgr.start(&self.host_cfg);
         }
-        if action_stop_host {
+        if act.stop_host {
             self.host_mgr.stop();
         }
-        if action_open_firewall {
+        if act.open_firewall {
             #[cfg(windows)]
             self.host_mgr.open_windows_firewall();
         }
-        if action_install_service {
+        if act.install_service {
             #[cfg(windows)]
             self.host_mgr.install_windows_service(&self.host_cfg);
         }
-        // Avoid spinning 100% CPU while idle on host panel; only repaint on UI events or incoming frames!
-        if self.host_mgr.running {
+        // Lightweight periodic repaint for reconnect countdown or live host status
+        if self.host_mgr.running || reconnecting_attempt.is_some() {
             if let Some(ref gpu) = self.gpu {
-                gpu.egui_ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                gpu.egui_ctx
+                    .request_repaint_after(Duration::from_millis(500));
             }
         }
     }
 }
-
 impl ApplicationHandler<UserEvent> for PrismApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.3.0 · 4:4:4 原画远程控制")
-            .with_inner_size(LogicalSize::new(1280.0, 780.0));
+            .with_title("PrismDesk v0.4.0 · 4:4:4 原画远程控制")
+            .with_inner_size(LogicalSize::new(1240.0, 760.0));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -1395,6 +725,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
 
         let egui_ctx = egui::Context::default();
         install_cjk_fallback_font(&egui_ctx);
+        theme::apply_prism_theme(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -1674,6 +1005,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
             // Only exit if we actually found an existing visible window on the current desktop;
             // if no window exists on this desktop, allow opening normally so the user is never locked out!
             for title in [
+                "PrismDesk v0.4.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.3.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.2.3 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.2 · 4:4:4 原画远程控制\0",
@@ -1734,16 +1066,67 @@ fn main() -> Result<()> {
         }
     }
 
+    let shared = SharedSessionState::new();
+    let probe_devices_shared = Arc::new(Mutex::new(saved_devices.clone()));
+    let probe_results: Arc<Mutex<HashMap<String, DeviceProbeStatus>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Lightweight background UDP probe thread (updates online green dot + RTT ms on saved device cards!)
+    {
+        let devs_ref = probe_devices_shared.clone();
+        let res_ref = probe_results.clone();
+        let shared_ref = shared.clone();
+        let proxy_ref = proxy.clone();
+        std::thread::spawn(move || loop {
+            let is_idle = !matches!(
+                *shared_ref.conn_state.lock(),
+                ConnectionState::Connected { .. }
+            );
+            if is_idle {
+                let list = devs_ref.lock().clone();
+                for d in list {
+                    if !d.is_direct {
+                        continue;
+                    }
+                    let addrs = d.candidate_addrs();
+                    let status = probe_device_endpoints(&addrs, 350);
+                    res_ref
+                        .lock()
+                        .insert(d.direct_addr.trim().to_string(), status);
+                }
+                let _ = proxy_ref.send_event(UserEvent::WakeRepaint);
+            }
+            std::thread::sleep(Duration::from_secs(4));
+        });
+    }
+
+    let active_tab = if cfg!(windows) {
+        NavTab::Host
+    } else {
+        NavTab::Devices
+    };
+
     let mut app = PrismApp {
         form,
+        active_tab,
+        show_add_device: false,
+        show_pairing_import: false,
+        show_host_logs: false,
+        pairing_import_input: String::new(),
         saved_devices,
+        probe_devices_shared,
+        probe_results,
         host_cfg,
         host_mgr,
         args,
-        shared: SharedSessionState::new(),
+        shared,
         proxy,
         gpu: None,
         auto_connected: false,
+        was_connected: false,
+        user_disconnected: false,
+        reconnect_attempts: 0,
+        last_reconnect_try: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(())

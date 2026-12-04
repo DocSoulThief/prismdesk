@@ -264,6 +264,14 @@ impl AsyncUdpSocket for PrismUdpSocket {
                 }
                 Poll::Ready(Ok(src)) => {
                     let data = rbuf.filled();
+                    // Ultra-lightweight 12-byte UDP online/RTT probe (`PRMP` -> `PRMO`)
+                    if data.len() == 12 && &data[..4] == b"PRMP" {
+                        let mut pong = [0u8; 12];
+                        pong[..4].copy_from_slice(b"PRMO");
+                        pong[4..12].copy_from_slice(&data[4..12]);
+                        let _ = self.inner.try_send_to(&pong, src);
+                        continue;
+                    }
                     if is_prism_packet(data) {
                         match data[4] {
                             KIND_SIGNAL => {
