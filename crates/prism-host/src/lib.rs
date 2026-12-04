@@ -77,6 +77,58 @@ struct Args {
     uninstall_service: bool,
 }
 
+pub struct EmbeddedHostConfig {
+    pub bind: SocketAddr,
+    pub peer_id: u64,
+    pub password: String,
+    pub server: Option<SocketAddr>,
+    pub view_only: bool,
+    pub test_pattern: bool,
+}
+
+/// Spawn the PrismDesk Host directly in-process on a background thread (used on macOS so
+/// ScreenCaptureKit & CGEventPost run inside the exact GUI `PrismDesk.app` process with full TCC permissions).
+pub fn spawn_embedded_host(
+    cfg: EmbeddedHostConfig,
+    stop: Arc<AtomicBool>,
+    log_cb: Arc<dyn Fn(String) + Send + Sync>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let args = Args {
+            bind: cfg.bind,
+            server: cfg.server,
+            id: Some(cfg.peer_id.to_string()),
+            password: Some(cfg.password),
+            monitor: 0,
+            test_pattern: cfg.test_pattern,
+            view_only: cfg.view_only,
+            install_service: false,
+            uninstall_service: false,
+        };
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                log_cb(format!("内置被控引擎启动失败: {e}"));
+                return;
+            }
+        };
+        log_cb(format!(
+            "内置被控引擎已就绪 (监听 UDP {} · ID {})",
+            args.bind.port(),
+            format_peer_id(cfg.peer_id)
+        ));
+        if let Err(e) = rt.block_on(run_host_with_stop(args, stop)) {
+            log_cb(format!("内置被控引擎异常退出: {e:#}"));
+        } else {
+            log_cb("内置被控引擎已安全停止".to_string());
+        }
+    })
+}
+
 pub fn run_cli_from<I, T>(itr: I) -> Result<()>
 where
     I: IntoIterator<Item = T>,
@@ -101,10 +153,10 @@ where
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run_host(args))
+    rt.block_on(run_host_with_stop(args, Arc::new(AtomicBool::new(false))))
 }
 
-async fn run_host(args: Args) -> Result<()> {
+async fn run_host_with_stop(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
 
     let peer_id = match args.id.as_deref().and_then(parse_peer_id) {
         Some(id) => id,
@@ -175,7 +227,22 @@ async fn run_host(args: Args) -> Result<()> {
     );
     println!("============================================================");
 
-    while let Some(incoming) = host_net.endpoint.accept().await {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            host_net.endpoint.close(0u32.into(), b"host stopped");
+            break;
+        }
+        let incoming = tokio::select! {
+            inc = host_net.endpoint.accept() => {
+                match inc {
+                    Some(i) => i,
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                continue;
+            }
+        };
         let host_net = host_net.clone();
         let caps = caps.clone();
         let monitor = args.monitor;

@@ -561,7 +561,13 @@ mod mac_impl {
     use std::time::{Duration, Instant};
 
     extern "C" {
-        fn prism_sck_start(monitor_index: u32, out_w: *mut u32, out_h: *mut u32) -> *mut c_void;
+        fn prism_sck_start(
+            monitor_index: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            err_buf: *mut std::ffi::c_char,
+            err_cap: usize,
+        ) -> *mut c_void;
         fn prism_sck_poll(
             handle: *mut c_void,
             dst: *mut u8,
@@ -586,10 +592,21 @@ mod mac_impl {
         pub fn new(monitor_index: u32) -> Result<Self> {
             let mut w = 0u32;
             let mut h = 0u32;
-            let handle = unsafe { prism_sck_start(monitor_index, &mut w, &mut h) };
+            let mut err_buf = [0u8; 256];
+            let handle = unsafe {
+                prism_sck_start(
+                    monitor_index,
+                    &mut w,
+                    &mut h,
+                    err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                    err_buf.len(),
+                )
+            };
             if handle.is_null() || w == 0 || h == 0 {
+                let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+                let detail = String::from_utf8_lossy(&err_buf[..end]).to_string();
                 return Err(anyhow!(
-                    "ScreenCaptureKit failed to start (grant Screen Recording permission to PrismDesk)"
+                    "ScreenCaptureKit failed ({detail})"
                 ));
             }
             tracing::info!(monitor_index, width = w, height = h, "Initialized macOS ScreenCaptureKit 60fps capturer");

@@ -109,10 +109,19 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 @end
 
-void* prism_sck_start(uint32_t monitor_index, uint32_t* out_w, uint32_t* out_h) {
+void* prism_sck_start(
+    uint32_t monitor_index,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    char* err_buf,
+    size_t err_cap
+) {
     @autoreleasepool {
         if (@available(macOS 12.3, *)) {
-            if (!CGPreflightScreenCaptureAccess()) {
+            // Ensure WindowServer connection is active
+            (void)CGMainDisplayID();
+            bool preflight = CGPreflightScreenCaptureAccess();
+            if (!preflight) {
                 CGRequestScreenCaptureAccess();
             }
 
@@ -129,10 +138,13 @@ void* prism_sck_start(uint32_t monitor_index, uint32_t* out_w, uint32_t* out_h) 
             dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC));
             long waitRes = dispatch_semaphore_wait(sem, timeout);
             if (waitRes != 0 || contentErr != nil || !foundContent || foundContent.displays.count == 0) {
-                fprintf(stderr, "[SCK] getShareableContent failed: wait=%ld err=%s displays=%lu\n",
-                        waitRes,
-                        contentErr ? [[contentErr localizedDescription] UTF8String] : "none",
-                        (unsigned long)(foundContent ? foundContent.displays.count : 0));
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap, "preflight=%d wait=%ld displays=%lu err=%s",
+                             preflight ? 1 : 0,
+                             waitRes,
+                             (unsigned long)(foundContent ? foundContent.displays.count : 0),
+                             contentErr ? [[contentErr localizedDescription] UTF8String] : "none");
+                }
                 return NULL;
             }
 
@@ -162,8 +174,10 @@ void* prism_sck_start(uint32_t monitor_index, uint32_t* out_w, uint32_t* out_h) 
             SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:session];
             NSError* addErr = nil;
             if (![stream addStreamOutput:session type:SCStreamOutputTypeScreen sampleHandlerQueue:session->_queue error:&addErr]) {
-                fprintf(stderr, "[SCK] addStreamOutput failed: %s\n",
-                        addErr ? [[addErr localizedDescription] UTF8String] : "unknown");
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap, "addStreamOutput err=%s",
+                             addErr ? [[addErr localizedDescription] UTF8String] : "unknown");
+                }
                 return NULL;
             }
             session->_stream = stream;
@@ -176,9 +190,11 @@ void* prism_sck_start(uint32_t monitor_index, uint32_t* out_w, uint32_t* out_h) 
             }];
             long startWait = dispatch_semaphore_wait(startSem, timeout);
             if (startWait != 0 || startErr != nil) {
-                fprintf(stderr, "[SCK] startCapture failed: wait=%ld err=%s\n",
-                        startWait,
-                        startErr ? [[startErr localizedDescription] UTF8String] : "unknown");
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap, "startCapture wait=%ld err=%s",
+                             startWait,
+                             startErr ? [[startErr localizedDescription] UTF8String] : "unknown");
+                }
                 return NULL;
             }
 

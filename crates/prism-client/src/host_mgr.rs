@@ -90,6 +90,10 @@ impl HostUiConfig {
 pub struct HostServiceManager {
     host_child: Option<Child>,
     server_child: Option<Child>,
+    #[cfg(target_os = "macos")]
+    embedded_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(target_os = "macos")]
+    embedded_thread: Option<std::thread::JoinHandle<()>>,
     pub running: bool,
     pub status_text: String,
     pub lan_ips: Vec<String>,
@@ -103,6 +107,10 @@ impl HostServiceManager {
         Self {
             host_child: None,
             server_child: None,
+            #[cfg(target_os = "macos")]
+            embedded_stop: None,
+            #[cfg(target_os = "macos")]
+            embedded_thread: None,
             running: false,
             status_text: "未启动".to_string(),
             lan_ips: detect_lan_ipv4s(),
@@ -127,6 +135,15 @@ impl HostServiceManager {
                 self.stop_server();
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(ref th) = self.embedded_thread {
+            if th.is_finished() {
+                let _ = self.embedded_thread.take().map(|h| h.join());
+                self.embedded_stop = None;
+                self.running = false;
+                self.status_text = "内置被控服务已退出".to_string();
+            }
+        }
     }
 
     pub fn start(&mut self, cfg: &HostUiConfig) {
@@ -134,6 +151,49 @@ impl HostServiceManager {
         self.stop();
         self.refresh_network_addrs();
         self.logs.lock().clear();
+
+        // On macOS, run the host directly IN-PROCESS inside the GUI `PrismDesk.app` process so
+        // ScreenCaptureKit & CGEventPost share the exact active WindowServer + TCC permission token
+        // and never leave orphaned child processes holding UDP 19445!
+        #[cfg(target_os = "macos")]
+        {
+            let bind: std::net::SocketAddr = format!("[::]:{}", cfg.bind_port)
+                .parse()
+                .unwrap_or_else(|_| ([0, 0, 0, 0], cfg.bind_port).into());
+            let server = cfg.server_addr.trim().parse().ok();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let logs_ref = self.logs.clone();
+            let log_cb = Arc::new(move |line: String| {
+                let mut g = logs_ref.lock();
+                g.push(line);
+                if g.len() > 80 {
+                    let n = g.len() - 80;
+                    g.drain(0..n);
+                }
+            });
+            let handle = prism_host::spawn_embedded_host(
+                prism_host::EmbeddedHostConfig {
+                    bind,
+                    peer_id: cfg.peer_id,
+                    password: cfg.password.clone(),
+                    server,
+                    view_only: cfg.view_only,
+                    test_pattern: cfg.test_pattern,
+                },
+                stop.clone(),
+                log_cb,
+            );
+            self.embedded_stop = Some(stop);
+            self.embedded_thread = Some(handle);
+            self.running = true;
+            self.status_text = format!(
+                "运行中 (内置引擎) · ID {} · 端口 {}",
+                format_peer_id(cfg.peer_id),
+                cfg.bind_port
+            );
+            info!(peer_id = cfg.peer_id, "Started in-process macOS prism-host service");
+            return;
+        }
 
         let (host_exe, prepend_daemon_flag) = if cfg!(target_os = "macos") {
             match std::env::current_exe() {
@@ -231,6 +291,15 @@ impl HostServiceManager {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(stop) = self.embedded_stop.take() {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(th) = self.embedded_thread.take() {
+                let _ = th.join();
+            }
+        }
         if let Some(mut c) = self.host_child.take() {
             let _ = c.kill();
             let _ = c.wait();
