@@ -248,6 +248,7 @@ struct PrismApp {
     show_add_device: bool,
     show_pairing_import: bool,
     show_host_logs: bool,
+    show_file_mgr: bool,
     pairing_import_input: String,
     saved_devices: Vec<SavedDevice>,
     probe_devices_shared: Arc<Mutex<Vec<SavedDevice>>>,
@@ -560,6 +561,10 @@ impl PrismApp {
         };
 
         let probe_snapshot = self.probe_results.lock().clone();
+        let remote_dir_snapshot = self.shared.remote_dir.lock().clone();
+        let file_transfer_snapshot = self.shared.file_transfer.lock().clone().filter(|t| {
+            !t.finished || t.updated_at.elapsed() < Duration::from_secs(12)
+        });
         let mut act = ui::UiActions::default();
 
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
@@ -569,10 +574,13 @@ impl PrismApp {
                 show_add_device: &mut self.show_add_device,
                 show_pairing_import: &mut self.show_pairing_import,
                 show_host_logs: &mut self.show_host_logs,
+                show_file_mgr: &mut self.show_file_mgr,
                 pairing_import_input: &mut self.pairing_import_input,
                 saved_devices: &self.saved_devices,
                 probe_snapshot: &probe_snapshot,
                 device_thumbs: &self.device_thumbs,
+                remote_dir: &remote_dir_snapshot,
+                file_transfer: file_transfer_snapshot.as_ref(),
                 host_cfg: &mut self.host_cfg,
                 host_mgr: &self.host_mgr,
                 conn_state: &conn_state,
@@ -648,6 +656,30 @@ impl PrismApp {
         // Execute deferred UI actions
         if let Some(msg) = act.toast_msg {
             self.shared.set_toast(msg);
+        }
+        if let Some(dir_path) = act.list_dir {
+            self.shared.remote_dir.lock().loading = true;
+            self.shared
+                .send_control(ControlMessage::ListDir { path: dir_path });
+        }
+        if let Some(dl_path) = act.download_file {
+            let fname = std::path::Path::new(&dl_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            *self.shared.file_transfer.lock() = Some(network::FileTransferProgress {
+                file_name: fname.clone(),
+                is_upload: false,
+                bytes_done: 0,
+                total_bytes: 0,
+                speed_mbps: 0.0,
+                finished: false,
+                updated_at: Instant::now(),
+            });
+            self.shared.set_toast(format!("正在从主机下载: {fname} ..."));
+            self.shared
+                .send_control(ControlMessage::DownloadFile { path: dl_path });
         }
         if let Some(dev) = act.import_device {
             self.form.apply_saved(&dev);
@@ -784,8 +816,15 @@ impl ApplicationHandler<UserEvent> for PrismApp {
         if self.gpu.is_some() {
             return;
         }
+        let win_icon = winit::window::Icon::from_rgba(
+            include_bytes!("../../../assets/prismdesk_64.rgba").to_vec(),
+            64,
+            64,
+        )
+        .ok();
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.7.0 · 4:4:4 原画远程控制")
+            .with_title("PrismDesk v0.8.0 · 4:4:4 原画远程控制")
+            .with_window_icon(win_icon)
             .with_inner_size(LogicalSize::new(1240.0, 760.0))
             .with_visible(!self.args.minimized);
         let window = Arc::new(
@@ -1172,6 +1211,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Restore existing window (even if hidden in Windows system tray!)
             for title in [
+                "PrismDesk v0.8.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.7.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.6.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.5.0 · 4:4:4 原画远程控制\0",
@@ -1297,6 +1337,7 @@ fn main() -> Result<()> {
         show_add_device: false,
         show_pairing_import: false,
         show_host_logs: false,
+        show_file_mgr: false,
         pairing_import_input: String::new(),
         saved_devices,
         probe_devices_shared,

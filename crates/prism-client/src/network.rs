@@ -8,7 +8,8 @@ use prism_net::{
 };
 use prism_proto::{
     hash_password, AuthRequest, ControlMessage, CursorShapeKind, EncodedFrame, FrameReassembler,
-    InputEvent, MonitorInfo, ReassembleResult, StreamConfig, TransportMode, VideoCodec,
+    InputEvent, MonitorInfo, ReassembleResult, RemoteFileEntry, StreamConfig, TransportMode,
+    VideoCodec,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +46,26 @@ pub struct TelemetryStats {
     pub transport: Option<TransportMode>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RemoteDirState {
+    pub path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<RemoteFileEntry>,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTransferProgress {
+    pub file_name: String,
+    pub is_upload: bool,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_mbps: f32,
+    pub finished: bool,
+    pub updated_at: Instant,
+}
+
 /// Shared state read by the GUI thread and updated by the network/decoder/audio threads.
 pub struct SharedSessionState {
     pub conn_state: Mutex<ConnectionState>,
@@ -56,6 +77,8 @@ pub struct SharedSessionState {
     pub audio_muted: Arc<AtomicBool>,
     pub cursor_shape: Mutex<CursorShapeKind>,
     pub toast: Mutex<Option<(String, Instant)>>,
+    pub remote_dir: Mutex<RemoteDirState>,
+    pub file_transfer: Mutex<Option<FileTransferProgress>>,
 }
 
 impl SharedSessionState {
@@ -70,6 +93,8 @@ impl SharedSessionState {
             audio_muted: Arc::new(AtomicBool::new(false)),
             cursor_shape: Mutex::new(CursorShapeKind::Default),
             toast: Mutex::new(None),
+            remote_dir: Mutex::new(RemoteDirState::default()),
+            file_transfer: Mutex::new(None),
         })
     }
 
@@ -265,8 +290,34 @@ async fn run_session(
             wake_file();
             match tokio::fs::read(&path).await {
                 Ok(data) => {
+                    let total = data.len() as u64;
+                    let t0 = Instant::now();
+                    *shared_file.file_transfer.lock() = Some(FileTransferProgress {
+                        file_name: file_name.clone(),
+                        is_upload: true,
+                        bytes_done: 0,
+                        total_bytes: total,
+                        speed_mbps: 0.0,
+                        finished: false,
+                        updated_at: Instant::now(),
+                    });
+                    wake_file();
                     if let Err(e) = send_file_bytes(&conn_file, &file_name, &data).await {
+                        *shared_file.file_transfer.lock() = None;
                         shared_file.set_toast(format!("文件发送失败: {e}"));
+                        wake_file();
+                    } else {
+                        let secs = t0.elapsed().as_secs_f32().max(0.01);
+                        let mbps = (total as f32 / (1024.0 * 1024.0)) / secs;
+                        *shared_file.file_transfer.lock() = Some(FileTransferProgress {
+                            file_name: file_name.clone(),
+                            is_upload: true,
+                            bytes_done: total,
+                            total_bytes: total,
+                            speed_mbps: mbps,
+                            finished: true,
+                            updated_at: Instant::now(),
+                        });
                         wake_file();
                     }
                 }
@@ -367,17 +418,22 @@ async fn run_session(
         }
     });
 
-    // Task 1: Accept multiplexed uni-streams (Persistent ordered video stream + Studio Audio)
+    // Task 1: Accept multiplexed uni-streams (Persistent ordered video stream + Studio Audio + Downloads)
     let conn_uni = conn.clone();
     let enc_tx_uni = enc_tx.clone();
     let audio_uni = audio_player.clone();
     let muted_flag = shared.audio_muted.clone();
+    let shared_uni = shared.clone();
+    let wake_uni = wake_ui.clone();
     let uni_task = tokio::spawn(async move {
         while let Ok(uni) = conn_uni.accept_uni().await {
             let tx = enc_tx_uni.clone();
             let ap = audio_uni.clone();
             let mf = muted_flag.clone();
+            let sh = shared_uni.clone();
+            let wk = wake_uni.clone();
             tokio::spawn(async move {
+                let t0 = Instant::now();
                 if let Ok(item) = recv_uni_stream(uni).await {
                     match item {
                         UniStreamItem::VideoStream(mut vstream) => {
@@ -395,7 +451,35 @@ async fn run_session(
                             ap.set_muted(mf.load(Ordering::Relaxed));
                             ap.push_frame(&audio);
                         }
-                        UniStreamItem::File { .. } => {}
+                        UniStreamItem::File { file_name, data } => {
+                            let total = data.len() as u64;
+                            let secs = t0.elapsed().as_secs_f32().max(0.01);
+                            let mbps = (total as f32 / (1024.0 * 1024.0)) / secs;
+                            match save_downloaded_file(&file_name, &data) {
+                                Ok(saved_path) => {
+                                    *sh.file_transfer.lock() = Some(FileTransferProgress {
+                                        file_name: file_name.clone(),
+                                        is_upload: false,
+                                        bytes_done: total,
+                                        total_bytes: total,
+                                        speed_mbps: mbps,
+                                        finished: true,
+                                        updated_at: Instant::now(),
+                                    });
+                                    sh.set_toast(format!(
+                                        "已下载到本机: {} ({:.2} MB · {:.1} MB/s)",
+                                        saved_path.display(),
+                                        total as f64 / (1024.0 * 1024.0),
+                                        mbps
+                                    ));
+                                    wk();
+                                }
+                                Err(e) => {
+                                    sh.set_toast(format!("保存下载文件失败: {e}"));
+                                    wk();
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -512,6 +596,21 @@ async fn run_session(
                         *shared.cursor_shape.lock() = shape;
                         wake_ui();
                     }
+                    Ok(ControlMessage::DirListing {
+                        path,
+                        parent_path,
+                        entries,
+                        error,
+                    }) => {
+                        *shared.remote_dir.lock() = RemoteDirState {
+                            path,
+                            parent_path,
+                            entries,
+                            error,
+                            loading: false,
+                        };
+                        wake_ui();
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         session_alive.store(false, Ordering::Relaxed);
@@ -534,6 +633,40 @@ async fn run_session(
     ctrl_send_task.abort();
     file_upload_task.abort();
     Ok(())
+}
+
+fn save_downloaded_file(file_name: &str, data: &[u8]) -> Result<PathBuf> {
+    let base_name = std::path::Path::new(file_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download.bin");
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = home.join("Downloads").join("PrismDesk");
+    std::fs::create_dir_all(&dir)?;
+    let mut dst = dir.join(base_name);
+    if dst.exists() {
+        let stem = dst
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download");
+        let ext = dst.extension().and_then(|s| s.to_str()).unwrap_or("");
+        for i in 1..1000 {
+            let candidate = if ext.is_empty() {
+                dir.join(format!("{stem}_{i}"))
+            } else {
+                dir.join(format!("{stem}_{i}.{ext}"))
+            };
+            if !candidate.exists() {
+                dst = candidate;
+                break;
+            }
+        }
+    }
+    std::fs::write(&dst, data)?;
+    Ok(dst)
 }
 
 fn now_us() -> u64 {

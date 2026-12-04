@@ -3,7 +3,7 @@
 use crate::devices::{decode_pairing_code, encode_pairing_code, DeviceProbeStatus, SavedDevice};
 use crate::host_mgr::{HostServiceManager, HostUiConfig};
 use crate::icons;
-use crate::network::{ConnectionState, TelemetryStats};
+use crate::network::{ConnectionState, FileTransferProgress, RemoteDirState, TelemetryStats};
 use crate::theme;
 use crate::{ConnectMode, NavTab, UiForm};
 use egui::{Align2, Color32, Margin, Pos2, Rect, RichText, Stroke, Vec2};
@@ -37,6 +37,8 @@ pub struct UiActions {
     pub import_device: Option<SavedDevice>,
     pub cancel_reconnect: bool,
     pub toast_msg: Option<String>,
+    pub list_dir: Option<String>,
+    pub download_file: Option<String>,
 }
 
 pub struct UiViewState<'a> {
@@ -45,10 +47,13 @@ pub struct UiViewState<'a> {
     pub show_add_device: &'a mut bool,
     pub show_pairing_import: &'a mut bool,
     pub show_host_logs: &'a mut bool,
+    pub show_file_mgr: &'a mut bool,
     pub pairing_import_input: &'a mut String,
     pub saved_devices: &'a [SavedDevice],
     pub probe_snapshot: &'a HashMap<String, DeviceProbeStatus>,
     pub device_thumbs: &'a HashMap<String, egui::TextureHandle>,
+    pub remote_dir: &'a RemoteDirState,
+    pub file_transfer: Option<&'a FileTransferProgress>,
     pub host_cfg: &'a mut HostUiConfig,
     pub host_mgr: &'a HostServiceManager,
     pub conn_state: &'a ConnectionState,
@@ -341,6 +346,17 @@ fn render_floating_hud(
                                 }
                             });
 
+                            if ui
+                                .button(if *st.show_file_mgr { "文件 · 开" } else { "文件" })
+                                .on_hover_text("双向文件管理与大文件传输")
+                                .clicked()
+                            {
+                                *st.show_file_mgr = !*st.show_file_mgr;
+                                if *st.show_file_mgr && st.remote_dir.path.is_empty() {
+                                    act.list_dir = Some(String::new());
+                                }
+                            }
+
                             if audio_available {
                                 let muted = *st.is_muted;
                                 if theme::icon_pill_button(
@@ -410,6 +426,237 @@ fn render_floating_hud(
                 }
             });
     }
+
+    // Bidirectional File Manager & Transfer Progress Floating Drawer
+    if *st.show_file_mgr {
+        render_file_manager_window(ctx, st, act);
+    }
+}
+
+fn render_file_manager_window(
+    ctx: &egui::Context,
+    st: &mut UiViewState<'_>,
+    act: &mut UiActions,
+) {
+    let mut open = *st.show_file_mgr;
+    egui::Window::new("双向文件传输")
+        .open(&mut open)
+        .default_width(540.0)
+        .default_height(420.0)
+        .resizable(true)
+        .collapsible(false)
+        .frame(
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(13, 17, 27, 246))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(88, 122, 180, 120),
+                ))
+                .rounding(egui::Rounding::same(16.0))
+                .inner_margin(Margin::same(16.0)),
+        )
+        .show(ctx, |ui| {
+            // Top path navigation bar
+            ui.horizontal(|ui| {
+                if let Some(ref parent) = st.remote_dir.parent_path {
+                    if ui
+                        .add(theme::ghost_button("上级", Vec2::new(54.0, 28.0)))
+                        .clicked()
+                    {
+                        act.list_dir = Some(parent.clone());
+                    }
+                }
+                if ui
+                    .add(theme::ghost_button("桌面", Vec2::new(54.0, 28.0)))
+                    .clicked()
+                {
+                    act.list_dir = Some(String::new());
+                }
+                if ui
+                    .add(theme::ghost_button("主目录", Vec2::new(62.0, 28.0)))
+                    .clicked()
+                {
+                    act.list_dir = Some("~".to_string());
+                }
+                if ui
+                    .add(theme::ghost_button("刷新", Vec2::new(54.0, 28.0)))
+                    .clicked()
+                {
+                    act.list_dir = Some(st.remote_dir.path.clone());
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if st.remote_dir.path.is_empty() {
+                        "正在加载主机目录..."
+                    } else {
+                        &st.remote_dir.path
+                    })
+                    .size(11.5)
+                    .monospace()
+                    .color(theme::TEXT_SECONDARY),
+                )
+                .truncate(),
+            );
+
+            // Live Transfer Progress Bar
+            if let Some(tr) = st.file_transfer {
+                ui.add_space(8.0);
+                theme::recessed_tile_frame().show(ui, |ui| {
+                    let dir_label = if tr.is_upload { "上传至主机" } else { "下载到本机" };
+                    let frac = if tr.finished {
+                        1.0
+                    } else if tr.total_bytes > 0 {
+                        (tr.bytes_done as f32 / tr.total_bytes as f32).clamp(0.08, 0.96)
+                    } else {
+                        0.35
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{dir_label} · {}", tr.file_name))
+                                .size(12.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let status = if tr.finished {
+                                format!(
+                                    "完成 · {:.2} MB ({:.1} MB/s)",
+                                    tr.total_bytes as f64 / (1024.0 * 1024.0),
+                                    tr.speed_mbps
+                                )
+                            } else {
+                                format!(
+                                    "传输中 · {:.2} MB",
+                                    tr.total_bytes as f64 / (1024.0 * 1024.0)
+                                )
+                            };
+                            ui.label(
+                                RichText::new(status)
+                                    .size(11.5)
+                                    .color(if tr.finished {
+                                        theme::ACCENT_EMERALD
+                                    } else {
+                                        theme::ACCENT_CYAN
+                                    }),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_height(6.0)
+                            .animate(!tr.finished),
+                    );
+                });
+            }
+
+            if let Some(ref err) = st.remote_dir.error {
+                ui.add_space(6.0);
+                render_error_banner(ui, err);
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical()
+                .max_height(250.0)
+                .show(ui, |ui| {
+                    if st.remote_dir.loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("正在读取主机目录...").color(theme::TEXT_SECONDARY));
+                        });
+                    } else if st.remote_dir.entries.is_empty() {
+                        ui.label(
+                            RichText::new("当前目录为空")
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        for entry in &st.remote_dir.entries {
+                            ui.horizontal(|ui| {
+                                if entry.is_dir {
+                                    theme::pill_badge(
+                                        ui,
+                                        "目录",
+                                        theme::ACCENT_CYAN,
+                                        Color32::from_rgba_unmultiplied(14, 48, 72, 210),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&entry.name)
+                                                    .size(13.0)
+                                                    .color(theme::TEXT_PRIMARY),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        act.list_dir = Some(entry.full_path.clone());
+                                    }
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.name)
+                                                .size(13.0)
+                                                .color(theme::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(theme::ghost_button(
+                                                    "下载",
+                                                    Vec2::new(54.0, 24.0),
+                                                ))
+                                                .clicked()
+                                            {
+                                                act.download_file = Some(entry.full_path.clone());
+                                            }
+                                            ui.label(
+                                                RichText::new(format_file_size(entry.size_bytes))
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(3.0);
+                        }
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("上传文件：直接将本机文件拖入远程桌面窗口，即可极速上传至主机桌面；下载文件默认保存在本机 Downloads/PrismDesk")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    *st.show_file_mgr = open;
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut UiActions) {
@@ -442,7 +689,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
                         );
                         theme::pill_badge(
                             ui,
-                            "v0.7",
+                            "v0.8",
                             theme::ACCENT_CYAN,
                             Color32::from_rgba_unmultiplied(14, 48, 72, 220),
                         );
@@ -499,47 +746,38 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
                     .inner_margin(Margin::same(12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        if cfg!(windows) {
-                            let online = st.host_mgr.running;
-                            let (txt, col) = if online {
-                                ("被控服务运行中", theme::ACCENT_EMERALD)
-                            } else {
-                                ("被控服务未启动", theme::TEXT_MUTED)
-                            };
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(
-                                    Vec2::new(12.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                theme::paint_status_dot(ui.painter(), r.center(), online);
-                                ui.label(RichText::new(txt).size(12.0).strong().color(col));
-                            });
-                            if let Some(ref ts) = st.host_mgr.tailscale_ip {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!("Tailscale · {ts}"))
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(theme::TEXT_SECONDARY),
-                                );
-                            }
+                        let online = st.host_mgr.running;
+                        let (txt, col) = if online {
+                            ("被控服务运行中", theme::ACCENT_EMERALD)
+                        } else if cfg!(target_os = "macos") {
+                            ("VideoToolbox 就绪", theme::ACCENT_CYAN)
                         } else {
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(
-                                    Vec2::new(12.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                theme::paint_status_dot(ui.painter(), r.center(), true);
-                                ui.label(
-                                    RichText::new("VideoToolbox 就绪")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(theme::ACCENT_EMERALD),
-                                );
-                            });
+                            ("被控服务未启动", theme::TEXT_MUTED)
+                        };
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(12.0, 14.0),
+                                egui::Sense::hover(),
+                            );
+                            theme::paint_status_dot(
+                                ui.painter(),
+                                r.center(),
+                                online || cfg!(target_os = "macos"),
+                            );
+                            ui.label(RichText::new(txt).size(12.0).strong().color(col));
+                        });
+                        if let Some(ref ts) = st.host_mgr.tailscale_ip {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Tailscale · {ts}"))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        } else if cfg!(target_os = "macos") {
                             ui.add_space(3.0);
                             ui.label(
-                                RichText::new("Apple Metal 硬件直出解码")
+                                RichText::new("双端互控 · Metal 硬解")
                                     .size(11.0)
                                     .color(theme::TEXT_SECONDARY),
                             );
@@ -1183,31 +1421,15 @@ fn render_host_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActi
     });
     ui.add_space(18.0);
 
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         theme::card_frame().show(ui, |ui| {
             ui.label(
-                RichText::new("当前运行在 macOS / Linux 主控端模式")
+                RichText::new("当前运行在 Linux 主控端模式")
                     .size(16.5)
                     .strong()
                     .color(Color32::WHITE),
             );
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("• Apple VideoToolbox 原生硬件解码（RealTime 零缓冲）")
-                    .size(13.0)
-                    .color(theme::ACCENT_EMERALD),
-            );
-            ui.label(
-                RichText::new("• 0ms 客户端本地硬件光标同步 + 60 / 120 / 144 FPS 高刷支持")
-                    .size(13.0)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.label(
-                RichText::new("• 主机音频低延迟回传、文字与截图剪贴板双向同步、拖拽传文件")
-                    .size(13.0)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(16.0);
+            ui.add_space(12.0);
             if theme::gradient_cta_button(
                 ui,
                 "前往「我的设备」开始连接",
@@ -1221,6 +1443,25 @@ fn render_host_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActi
             }
         });
         return;
+    }
+
+    if cfg!(target_os = "macos") {
+        egui::Frame::none()
+            .fill(Color32::from_rgba_unmultiplied(16, 30, 52, 220))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(56, 189, 248, 85),
+            ))
+            .rounding(egui::Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(16.0, 11.0))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("macOS 双端被控提示：首次被 Windows 远程控制时，请在「系统设置 → 隐私与安全性」中为 PrismDesk 开启「屏幕录制」与「辅助功能」权限。")
+                        .size(12.0)
+                        .color(Color32::from_rgb(186, 224, 255)),
+                );
+            });
+        ui.add_space(14.0);
     }
 
     // Hero Host Status & Recessed Identity Tiles Card
@@ -1373,8 +1614,15 @@ fn render_host_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActi
                 ))
                 .clicked()
             {
-                let host_name =
-                    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows 主机".into());
+                let host_name = std::env::var("COMPUTERNAME")
+                    .or_else(|_| std::env::var("HOSTNAME"))
+                    .unwrap_or_else(|_| {
+                        if cfg!(target_os = "macos") {
+                            "Mac 主机".into()
+                        } else {
+                            "Windows 主机".into()
+                        }
+                    });
                 let primary = if !ts_ep.is_empty() { &ts_ep } else { &lan_ep };
                 let backup = if !ts_ep.is_empty() && !lan_ep.is_empty() {
                     &lan_ep

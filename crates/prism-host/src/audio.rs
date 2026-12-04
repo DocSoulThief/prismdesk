@@ -10,12 +10,13 @@ use tokio::sync::mpsc;
 pub fn spawn_audio_capture(
     running: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
+    low_bw: Arc<AtomicBool>,
     tx: mpsc::Sender<AudioFrame>,
 ) -> bool {
     #[cfg(windows)]
     {
         std::thread::spawn(move || {
-            if let Err(e) = win_impl::capture_loop(running, enabled, tx) {
+            if let Err(e) = win_impl::capture_loop(running, enabled, low_bw, tx) {
                 tracing::warn!(error = %e, "WASAPI audio loopback ended");
             }
         });
@@ -23,7 +24,7 @@ pub fn spawn_audio_capture(
     }
     #[cfg(not(windows))]
     {
-        let _ = (running, enabled, tx);
+        let _ = (running, enabled, low_bw, tx);
         false
     }
 }
@@ -31,7 +32,7 @@ pub fn spawn_audio_capture(
 #[cfg(windows)]
 mod win_impl {
     use anyhow::{Context, Result};
-    use prism_proto::{compress_pcm_i16, AudioFrame};
+    use prism_proto::{compress_pcm_i16, compress_pcm_low_bandwidth_i16, AudioFrame};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -62,6 +63,7 @@ mod win_impl {
     pub fn capture_loop(
         running: Arc<AtomicBool>,
         enabled: Arc<AtomicBool>,
+        low_bw: Arc<AtomicBool>,
         tx: mpsc::Sender<AudioFrame>,
     ) -> Result<()> {
         unsafe {
@@ -197,7 +199,12 @@ mod win_impl {
                     // Skip completely silent packets (0 bandwidth when quiet!)
                     let has_signal = accum.iter().any(|&s| s.abs() > 8);
                     if has_signal {
-                        if let Ok(compressed_pcm) = compress_pcm_i16(&accum) {
+                        let enc_res = if low_bw.load(Ordering::Relaxed) {
+                            compress_pcm_low_bandwidth_i16(&accum, 2)
+                        } else {
+                            compress_pcm_i16(&accum)
+                        };
+                        if let Ok(compressed_pcm) = enc_res {
                             let ts = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()

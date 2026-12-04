@@ -17,12 +17,12 @@ use encoder::{
 use input::InputInjector;
 use parking_lot::Mutex;
 use prism_net::{
-    open_video_stream, read_control, recv_uni_stream, send_audio_frame, write_control,
-    write_video_stream_frame, HostNetEndpoint, UniStreamItem,
+    open_video_stream, read_control, recv_uni_stream, send_audio_frame, send_file_bytes,
+    write_control, write_video_stream_frame, HostNetEndpoint, UniStreamItem,
 };
 use prism_proto::{
-    format_peer_id, hash_password, parse_peer_id, AuthResponse, ControlMessage, StreamConfig,
-    TransportMode,
+    format_peer_id, hash_password, parse_peer_id, AuthResponse, ControlMessage, RemoteFileEntry,
+    StreamConfig, TransportMode,
 };
 use rand::Rng;
 use std::net::SocketAddr;
@@ -384,15 +384,23 @@ async fn handle_client_session(
     // Session lifecycle & shared command slots
     let running = Arc::new(AtomicBool::new(true));
     let audio_enabled = Arc::new(AtomicBool::new(true));
+    let low_bw_audio = Arc::new(AtomicBool::new(false));
     let pending_config: Arc<Mutex<Option<StreamConfig>>> = Arc::new(Mutex::new(None));
+    let user_target_config: Arc<Mutex<StreamConfig>> =
+        Arc::new(Mutex::new(auth_req.preferred_config));
     let pending_monitor: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
     let keyframe_requested = Arc::new(AtomicBool::new(false));
     let last_clipboard: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let last_clip_img_hash: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
 
-    // === Task A: WASAPI Studio Lossless Audio Capture & Sender ===
+    // === Task A: WASAPI Audio Capture & Sender (LAN Lossless / WAN Auto Low-Bandwidth ADPCM) ===
     let (audio_tx, mut audio_rx) = mpsc::channel(8);
-    audio::spawn_audio_capture(running.clone(), audio_enabled.clone(), audio_tx);
+    audio::spawn_audio_capture(
+        running.clone(),
+        audio_enabled.clone(),
+        low_bw_audio.clone(),
+        audio_tx,
+    );
     let conn_audio = conn.clone();
     let audio_task = tokio::spawn(async move {
         while let Some(frame) = audio_rx.recv().await {
@@ -740,8 +748,12 @@ async fn handle_client_session(
         }
     });
 
-    // Single persistent strictly-ordered QUIC video stream (zero per-frame stream overhead, zero out-of-order stutters!)
+    // Single persistent strictly-ordered QUIC video stream + Smart ABR & WAN audio auto-switching
     let conn_video = conn.clone();
+    let abr_pending_cfg = pending_config.clone();
+    let abr_user_cfg = user_target_config.clone();
+    let abr_low_bw_audio = low_bw_audio.clone();
+    let abr_kf = keyframe_requested.clone();
     let video_task = tokio::spawn(async move {
         let mut video_uni = match open_video_stream(&conn_video).await {
             Ok(s) => s,
@@ -750,10 +762,71 @@ async fn handle_client_session(
                 return;
             }
         };
+        let mut cur_abr_kbps = abr_user_cfg.lock().bitrate_kbps.max(3_000);
+        let mut last_abr_adjust = Instant::now();
+        let mut healthy_since = Instant::now();
+        let mut slow_sends_in_window = 0u32;
+        let mut window_start = Instant::now();
+
         while let Some(frame) = frame_rx.recv().await {
+            let send_t0 = Instant::now();
             if let Err(e) = write_video_stream_frame(&mut video_uni, &frame).await {
                 warn!(error = %e, "Failed to send video frame");
                 break;
+            }
+            let send_ms = send_t0.elapsed().as_millis() as u32;
+            let rtt_ms = conn_video.rtt().as_millis() as u32;
+
+            // Auto-switch audio codec: studio lossless on LAN (<20ms), low-bandwidth ADPCM on WAN (>=25ms)
+            if rtt_ms >= 25 {
+                abr_low_bw_audio.store(true, Ordering::Relaxed);
+            } else if rtt_ms <= 18 {
+                abr_low_bw_audio.store(false, Ordering::Relaxed);
+            }
+
+            if send_ms > 38 {
+                slow_sends_in_window += 1;
+            }
+            if window_start.elapsed() >= Duration::from_secs(2) {
+                let user_cfg = *abr_user_cfg.lock();
+                let max_kbps = user_cfg.bitrate_kbps.max(3_000);
+                let min_kbps = 3_000u32.min(max_kbps);
+                if cur_abr_kbps > max_kbps {
+                    cur_abr_kbps = max_kbps;
+                }
+
+                let congested = rtt_ms >= 85 || slow_sends_in_window >= 3;
+                if congested {
+                    healthy_since = Instant::now();
+                    if last_abr_adjust.elapsed() >= Duration::from_secs(4) && cur_abr_kbps > min_kbps {
+                        let next_kbps = ((cur_abr_kbps as f32) * 0.72) as u32;
+                        cur_abr_kbps = next_kbps.max(min_kbps);
+                        let mut adapted = user_cfg;
+                        adapted.bitrate_kbps = cur_abr_kbps;
+                        *abr_pending_cfg.lock() = Some(adapted);
+                        abr_kf.store(true, Ordering::Release);
+                        last_abr_adjust = Instant::now();
+                        info!(rtt_ms, slow_sends_in_window, new_kbps = cur_abr_kbps, "ABR stepped down bitrate for weak network");
+                    }
+                } else if rtt_ms <= 50
+                    && slow_sends_in_window == 0
+                    && cur_abr_kbps < max_kbps
+                    && healthy_since.elapsed() >= Duration::from_secs(8)
+                    && last_abr_adjust.elapsed() >= Duration::from_secs(5)
+                {
+                    let next_kbps = (((cur_abr_kbps as f32) * 1.25) as u32).min(max_kbps);
+                    if next_kbps > cur_abr_kbps + 500 {
+                        cur_abr_kbps = next_kbps;
+                        let mut adapted = user_cfg;
+                        adapted.bitrate_kbps = cur_abr_kbps;
+                        *abr_pending_cfg.lock() = Some(adapted);
+                        last_abr_adjust = Instant::now();
+                        info!(rtt_ms, new_kbps = cur_abr_kbps, "ABR stepped up bitrate on healthy network");
+                    }
+                }
+
+                slow_sends_in_window = 0;
+                window_start = Instant::now();
             }
         }
     });
@@ -772,6 +845,7 @@ async fn handle_client_session(
                 }
             }
             ControlMessage::SetStreamConfig(cfg) => {
+                *user_target_config.lock() = cfg;
                 *pending_config.lock() = Some(cfg);
             }
             ControlMessage::RequestKeyFrame => {
@@ -839,6 +913,45 @@ async fn handle_client_session(
             ControlMessage::SetAudioEnabled { enabled } => {
                 audio_enabled.store(enabled, Ordering::Relaxed);
             }
+            ControlMessage::ListDir { path } => {
+                let listing = build_dir_listing(&path);
+                let _ = ctrl_tx.send(listing);
+            }
+            ControlMessage::DownloadFile { path } => {
+                let conn_dl = conn.clone();
+                let ctrl_dl = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let p = PathBuf::from(&path);
+                    let file_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("download.bin")
+                        .to_string();
+                    match tokio::fs::read(&p).await {
+                        Ok(data) if data.len() <= 256 * 1024 * 1024 => {
+                            if let Err(e) = send_file_bytes(&conn_dl, &file_name, &data).await {
+                                warn!(error = %e, %file_name, "Failed to stream requested file to client");
+                            } else {
+                                info!(%file_name, bytes = data.len(), "Streamed file to client");
+                            }
+                        }
+                        Ok(data) => {
+                            let _ = ctrl_dl.send(ControlMessage::DirListing {
+                                path: p.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+                                parent_path: None,
+                                entries: Vec::new(),
+                                error: Some(format!(
+                                    "文件过大 ({:.1} MB)，当前单文件上限 256 MB",
+                                    data.len() as f64 / (1024.0 * 1024.0)
+                                )),
+                            });
+                        }
+                        Err(e) => {
+                            warn!(error = %e, %path, "Failed to read requested file");
+                        }
+                    }
+                });
+            }
             _ => {}
         }
     }
@@ -855,6 +968,73 @@ async fn handle_client_session(
     let _ = clip_thread.join();
     let _ = cursor_thread.join();
     Ok(())
+}
+
+fn build_dir_listing(raw_path: &str) -> ControlMessage {
+    let target = if raw_path.trim().is_empty() {
+        default_browse_dir()
+    } else if raw_path.trim() == "~" {
+        default_home_dir()
+    } else {
+        PathBuf::from(raw_path.trim())
+    };
+
+    let parent_path = target.parent().map(|p| p.display().to_string());
+    let mut entries = Vec::new();
+    match std::fs::read_dir(&target) {
+        Ok(rd) => {
+            for item in rd.flatten().take(300) {
+                let name = item.file_name().to_string_lossy().to_string();
+                let meta = item.metadata().ok();
+                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                let size_bytes = if is_dir {
+                    0
+                } else {
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                };
+                entries.push(RemoteFileEntry {
+                    name,
+                    full_path: item.path().display().to_string(),
+                    is_dir,
+                    size_bytes,
+                });
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            ControlMessage::DirListing {
+                path: target.display().to_string(),
+                parent_path,
+                entries,
+                error: None,
+            }
+        }
+        Err(e) => ControlMessage::DirListing {
+            path: target.display().to_string(),
+            parent_path,
+            entries: Vec::new(),
+            error: Some(format!("无法读取目录: {e}")),
+        },
+    }
+}
+
+fn default_home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_browse_dir() -> PathBuf {
+    let home = default_home_dir();
+    let desktop = home.join("Desktop");
+    if desktop.is_dir() {
+        desktop
+    } else {
+        home
+    }
 }
 
 fn save_received_file(file_name: &str, data: &[u8]) -> Result<PathBuf> {

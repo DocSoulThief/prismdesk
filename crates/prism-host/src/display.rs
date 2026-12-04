@@ -10,7 +10,30 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     {
         win_impl::enumerate_monitors()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayPixelsWide(display: u32) -> usize;
+            fn CGDisplayPixelsHigh(display: u32) -> usize;
+        }
+        let (w, h) = unsafe {
+            let d = CGMainDisplayID();
+            (
+                CGDisplayPixelsWide(d).max(640) as u32,
+                CGDisplayPixelsHigh(d).max(480) as u32,
+            )
+        };
+        vec![MonitorInfo {
+            index: 0,
+            name: format!("Mac 显示器 ({w}×{h})"),
+            width: w,
+            height: h,
+            is_primary: true,
+        }]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         vec![MonitorInfo {
             index: 0,

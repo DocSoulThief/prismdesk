@@ -164,6 +164,30 @@ pub enum ControlMessage {
     CursorShape {
         shape: CursorShapeKind,
     },
+    /// Request directory listing from host (empty path = host Desktop/Home).
+    ListDir {
+        path: String,
+    },
+    /// Directory listing returned by host for the bidirectional file manager.
+    DirListing {
+        path: String,
+        parent_path: Option<String>,
+        entries: Vec<RemoteFileEntry>,
+        error: Option<String>,
+    },
+    /// Request host to stream a file back to the client over a QUIC uni stream.
+    DownloadFile {
+        path: String,
+    },
+}
+
+/// A single file or directory entry returned by `ControlMessage::DirListing`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteFileEntry {
+    pub name: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
 }
 
 /// Encode a length-prefixed ControlMessage (4-byte big-endian length + bincode payload).

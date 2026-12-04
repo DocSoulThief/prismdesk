@@ -17,6 +17,8 @@ pub enum ScreenCapturer {
     Dxgi(dxgi_impl::DxgiCapturer),
     #[cfg(windows)]
     Gdi(gdi_impl::GdiCapturer),
+    #[cfg(target_os = "macos")]
+    MacCg(mac_impl::MacCgCapturer),
     TestPattern(TestPatternCapturer),
 }
 
@@ -39,10 +41,20 @@ impl ScreenCapturer {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            match mac_impl::MacCgCapturer::new(monitor_index) {
+                Ok(c) => Ok(Self::MacCg(c)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "macOS CoreGraphics capture unavailable (grant Screen Recording permission in System Settings); falling back to test pattern");
+                    Ok(Self::TestPattern(TestPatternCapturer::new(1920, 1080)))
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = monitor_index;
-            tracing::warn!("DXGI capture is only available on Windows; using 4:4:4 test pattern");
+            tracing::warn!("Screen capture not yet implemented on this OS; using 4:4:4 test pattern");
             Ok(Self::TestPattern(TestPatternCapturer::new(1920, 1080)))
         }
     }
@@ -53,6 +65,8 @@ impl ScreenCapturer {
             Self::Dxgi(c) => (c.width, c.height),
             #[cfg(windows)]
             Self::Gdi(c) => (c.width, c.height),
+            #[cfg(target_os = "macos")]
+            Self::MacCg(c) => (c.width, c.height),
             Self::TestPattern(c) => (c.width, c.height),
         }
     }
@@ -69,6 +83,8 @@ impl ScreenCapturer {
             Self::Dxgi(c) => c.capture_into(timeout_ms, out_bgra),
             #[cfg(windows)]
             Self::Gdi(c) => Ok(Some(c.capture_into(out_bgra)?)),
+            #[cfg(target_os = "macos")]
+            Self::MacCg(c) => Ok(Some(c.capture_into(out_bgra)?)),
             Self::TestPattern(c) => Ok(Some(c.next_frame_into(out_bgra))),
         }
     }
@@ -540,6 +556,102 @@ mod gdi_impl {
             let w = GetSystemMetrics(SM_CXSCREEN).max(640) as u32;
             let h = GetSystemMetrics(SM_CYSCREEN).max(480) as u32;
             (0, 0, w, h)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_impl {
+    use anyhow::{anyhow, Result};
+    use std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayCreateImage(display: u32) -> *mut c_void;
+        fn CGImageGetWidth(image: *mut c_void) -> usize;
+        fn CGImageGetHeight(image: *mut c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *mut c_void) -> usize;
+        fn CGImageGetDataProvider(image: *mut c_void) -> *mut c_void;
+        fn CGDataProviderCopyData(provider: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDataGetBytePtr(the_data: *mut c_void) -> *const u8;
+        fn CFDataGetLength(the_data: *mut c_void) -> isize;
+        fn CFRelease(cf: *mut c_void);
+    }
+
+    pub struct MacCgCapturer {
+        display_id: u32,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    impl MacCgCapturer {
+        pub fn new(_monitor_index: u32) -> Result<Self> {
+            let display_id = unsafe { CGMainDisplayID() };
+            let img = unsafe { CGDisplayCreateImage(display_id) };
+            if img.is_null() {
+                return Err(anyhow!(
+                    "CGDisplayCreateImage returned null (please grant Screen Recording permission to PrismDesk)"
+                ));
+            }
+            let width = unsafe { CGImageGetWidth(img) } as u32;
+            let height = unsafe { CGImageGetHeight(img) } as u32;
+            unsafe { CFRelease(img) };
+            if width == 0 || height == 0 {
+                return Err(anyhow!("macOS display returned 0x0 image"));
+            }
+            tracing::info!(display_id, width, height, "Initialized macOS CoreGraphics screen capturer");
+            Ok(Self {
+                display_id,
+                width,
+                height,
+            })
+        }
+
+        pub fn capture_into(&mut self, out_bgra: &mut Vec<u8>) -> Result<(u32, u32)> {
+            unsafe {
+                let img = CGDisplayCreateImage(self.display_id);
+                if img.is_null() {
+                    return Err(anyhow!("CGDisplayCreateImage failed"));
+                }
+                let w = CGImageGetWidth(img);
+                let h = CGImageGetHeight(img);
+                let bpr = CGImageGetBytesPerRow(img);
+                let provider = CGImageGetDataProvider(img);
+                let cf_data = CGDataProviderCopyData(provider);
+                if cf_data.is_null() {
+                    CFRelease(img);
+                    return Err(anyhow!("CGDataProviderCopyData returned null"));
+                }
+                let src_ptr = CFDataGetBytePtr(cf_data);
+                let src_len = CFDataGetLength(cf_data).max(0) as usize;
+                let row_bytes = w * 4;
+                let total = row_bytes * h;
+                out_bgra.resize(total, 0);
+
+                if !src_ptr.is_null() && src_len >= h * bpr {
+                    let src = std::slice::from_raw_parts(src_ptr, src_len);
+                    if bpr == row_bytes {
+                        out_bgra.copy_from_slice(&src[..total]);
+                    } else {
+                        for y in 0..h {
+                            let s0 = y * bpr;
+                            let d0 = y * row_bytes;
+                            out_bgra[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+                        }
+                    }
+                }
+
+                CFRelease(cf_data);
+                CFRelease(img);
+                self.width = w as u32;
+                self.height = h as u32;
+                Ok((self.width, self.height))
+            }
         }
     }
 }

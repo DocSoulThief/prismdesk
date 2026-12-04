@@ -27,8 +27,8 @@ if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [
     fi
 fi
 
-echo "=== [3/4] 编译原生 macOS Release 客户端 (Metal + Retina 4:4:4) ==="
-cargo build --release -p prism-client
+echo "=== [3/4] 编译原生 macOS Release 客户端与被控端 (Metal + Retina + CoreGraphics) ==="
+cargo build --release -p prism-client -p prism-host
 
 echo "=== [4/4] 打包 Retina 原生 PrismDesk.app ==="
 APP_DIR="$ROOT_DIR/dist/PrismDesk.app"
@@ -36,7 +36,24 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$ROOT_DIR/target/release/PrismDesk" "$APP_DIR/Contents/MacOS/PrismDesk"
-chmod +x "$APP_DIR/Contents/MacOS/PrismDesk"
+cp "$ROOT_DIR/target/release/prism-host" "$APP_DIR/Contents/MacOS/prism-host"
+chmod +x "$APP_DIR/Contents/MacOS/PrismDesk" "$APP_DIR/Contents/MacOS/prism-host"
+
+if [ -f "$ROOT_DIR/assets/prismdesk.png" ] && command -v iconutil >/dev/null 2>&1; then
+    ICONSET="$ROOT_DIR/dist/PrismDesk.iconset"
+    rm -rf "$ICONSET" && mkdir -p "$ICONSET"
+    sips -z 16 16     "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_16x16.png" >/dev/null
+    sips -z 32 32     "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_16x16@2x.png" >/dev/null
+    sips -z 32 32     "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_32x32.png" >/dev/null
+    sips -z 64 64     "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_32x32@2x.png" >/dev/null
+    sips -z 128 128   "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_128x128.png" >/dev/null
+    sips -z 256 256   "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+    sips -z 256 256   "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_256x256.png" >/dev/null
+    sips -z 512 512   "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+    sips -z 512 512   "$ROOT_DIR/assets/prismdesk.png" --out "$ICONSET/icon_512x512.png" >/dev/null
+    iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/PrismDesk.icns"
+    rm -rf "$ICONSET"
+fi
 
 cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -50,10 +67,12 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.prismdesk.client</string>
     <key>CFBundleVersion</key>
-    <string>0.7.0</string>
+    <string>0.8.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.7.0</string>
+    <string>0.8.0</string>
     <key>CFBundleExecutable</key>
+    <string>PrismDesk</string>
+    <key>CFBundleIconFile</key>
     <string>PrismDesk</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>

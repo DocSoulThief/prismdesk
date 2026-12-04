@@ -237,22 +237,24 @@ where
             return;
         }
 
-        // Try loading PrismDesk.ico next to PrismDesk.exe, fallback to standard app icon
-        let mut hicon = 0isize;
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let ico = dir.join("PrismDesk.ico");
-                if ico.is_file() {
-                    let mut wide: Vec<u16> = ico.to_string_lossy().encode_utf16().collect();
-                    wide.push(0);
-                    hicon = LoadImageW(
-                        0,
-                        wide.as_ptr(),
-                        IMAGE_ICON,
-                        32,
-                        32,
-                        LR_LOADFROMFILE | LR_DEFAULTSIZE,
-                    );
+        // Load embedded PrismDesk PE icon first, then external PrismDesk.ico, then fallback
+        let mut hicon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 32, 32, LR_DEFAULTSIZE);
+        if hicon == 0 {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let ico = dir.join("PrismDesk.ico");
+                    if ico.is_file() {
+                        let mut wide: Vec<u16> = ico.to_string_lossy().encode_utf16().collect();
+                        wide.push(0);
+                        hicon = LoadImageW(
+                            0,
+                            wide.as_ptr(),
+                            IMAGE_ICON,
+                            32,
+                            32,
+                            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                        );
+                    }
                 }
             }
         }
