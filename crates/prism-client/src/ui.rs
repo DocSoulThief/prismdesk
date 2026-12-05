@@ -689,7 +689,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
                         );
                         theme::pill_badge(
                             ui,
-                            "v0.8",
+                            "v0.9",
                             theme::ACCENT_CYAN,
                             Color32::from_rgba_unmultiplied(14, 48, 72, 220),
                         );

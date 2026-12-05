@@ -159,11 +159,19 @@ void* prism_sck_start(
 
             NSUInteger idx = (monitor_index < foundContent.displays.count) ? monitor_index : 0;
             SCDisplay* display = foundContent.displays[idx];
-            uint32_t capW = (uint32_t)display.width;
-            uint32_t capH = (uint32_t)display.height;
+            // Capture at crisp Retina HiDPI (2x logical, smoothly capped at 2560px wide for 60fps HEVC)
+            double rawW = (double)display.width * 2.0;
+            double rawH = (double)display.height * 2.0;
+            if (rawW > 2560.0) {
+                double scale = 2560.0 / rawW;
+                rawW = 2560.0;
+                rawH = rawH * scale;
+            }
+            uint32_t capW = (uint32_t)rawW;
+            uint32_t capH = (uint32_t)rawH;
             if (capW < 640) capW = 640;
             if (capH < 480) capH = 480;
-            // Ensure even dimensions for video encoders
+            // Ensure even dimensions for hardware HEVC encoders
             capW = capW & ~1u;
             capH = capH & ~1u;
 

@@ -109,6 +109,14 @@ pub fn detect_capabilities() -> EncoderCapabilities {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        // Apple Silicon / Intel native VideoToolbox HEVC hardware encoder (zero ffmpeg dependency!)
+        if !available.contains(&VideoCodec::HevcHardware) {
+            available.insert(0, VideoCodec::HevcHardware);
+        }
+    }
+
     // Pure-Rust 100% lossless RGB tile engine is ALWAYS available
     available.push(VideoCodec::LosslessRgbTile);
 
@@ -172,6 +180,8 @@ pub struct VideoEncoderEngine {
 enum ActiveBackend {
     Lossless(LosslessTileEncoder),
     Ffmpeg(FfmpegPipeEncoder),
+    #[cfg(target_os = "macos")]
+    MacVt(mac_vt_impl::MacVtHevcEncoder),
 }
 
 impl VideoEncoderEngine {
@@ -218,6 +228,12 @@ impl VideoEncoderEngine {
         match config.codec {
             VideoCodec::LosslessRgbTile => Ok(ActiveBackend::Lossless(LosslessTileEncoder::new(1))),
             VideoCodec::Hevc444 | VideoCodec::HevcHardware => {
+                #[cfg(target_os = "macos")]
+                if config.codec == VideoCodec::HevcHardware {
+                    return Ok(ActiveBackend::MacVt(mac_vt_impl::MacVtHevcEncoder::new(
+                        width, height, config,
+                    )?));
+                }
                 let ff = caps
                     .ffmpeg_path
                     .as_ref()
@@ -307,6 +323,25 @@ impl VideoEncoderEngine {
                         timestamp_us: ts,
                         codec: VideoCodec::LosslessRgbTile,
                         color_space: ColorSpace::Bgra8,
+                        width,
+                        height,
+                        is_keyframe: is_kf,
+                        data,
+                    }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            #[cfg(target_os = "macos")]
+            ActiveBackend::MacVt(enc) => {
+                if let Some((data, is_kf)) = enc.encode_bgra(bgra, width, height, force_keyframe)? {
+                    let id = self.frame_id;
+                    self.frame_id = self.frame_id.wrapping_add(1).max(1);
+                    Ok(vec![EncodedFrame {
+                        frame_id: id,
+                        timestamp_us: ts,
+                        codec: VideoCodec::HevcHardware,
+                        color_space: ColorSpace::Yuv444FullBt709,
                         width,
                         height,
                         is_keyframe: is_kf,
@@ -1147,5 +1182,104 @@ mod tests {
 
         assert!(total_aus >= 3, "expected at least 3 HEVC 4:4:4 AUs, got {total_aus}");
         assert!(saw_keyframe, "expected at least one IDR keyframe AU");
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_vt_impl {
+    use anyhow::{anyhow, Result};
+    use prism_proto::StreamConfig;
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn prism_vt_enc_create(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+        ) -> *mut c_void;
+        fn prism_vt_enc_encode(
+            handle: *mut c_void,
+            bgra: *const u8,
+            width: u32,
+            height: u32,
+            force_kf: i32,
+            out_ptr: *mut *const u8,
+            out_len: *mut usize,
+            out_is_kf: *mut i32,
+        ) -> i32;
+        fn prism_vt_enc_destroy(handle: *mut c_void);
+    }
+
+    pub struct MacVtHevcEncoder {
+        handle: *mut c_void,
+    }
+
+    unsafe impl Send for MacVtHevcEncoder {}
+
+    impl MacVtHevcEncoder {
+        pub fn new(width: u32, height: u32, cfg: StreamConfig) -> Result<Self> {
+            let fps = cfg.target_fps.clamp(15, 144) as u32;
+            let bitrate = cfg.bitrate_kbps.max(4_000);
+            let handle = unsafe { prism_vt_enc_create(width, height, fps, bitrate) };
+            if handle.is_null() {
+                return Err(anyhow!(
+                    "Apple VideoToolbox HEVC encoder init failed ({width}x{height}@{fps}fps)"
+                ));
+            }
+            tracing::info!(
+                width,
+                height,
+                fps,
+                bitrate_kbps = bitrate,
+                "Initialized native Apple VideoToolbox HEVC hardware encoder"
+            );
+            Ok(Self { handle })
+        }
+
+        pub fn encode_bgra(
+            &mut self,
+            bgra: &[u8],
+            width: u32,
+            height: u32,
+            force_kf: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>> {
+            let expected = (width as usize) * (height as usize) * 4;
+            if bgra.len() < expected {
+                return Ok(None);
+            }
+            let mut out_ptr: *const u8 = std::ptr::null();
+            let mut out_len: usize = 0;
+            let mut out_is_kf: i32 = 0;
+            let rc = unsafe {
+                prism_vt_enc_encode(
+                    self.handle,
+                    bgra.as_ptr(),
+                    width,
+                    height,
+                    if force_kf { 1 } else { 0 },
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut out_is_kf,
+                )
+            };
+            if rc == 1 && !out_ptr.is_null() && out_len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+                Ok(Some((slice.to_vec(), out_is_kf != 0)))
+            } else if rc == 0 {
+                Ok(None)
+            } else {
+                Err(anyhow!("Apple VideoToolbox HEVC encode error (rc={rc})"))
+            }
+        }
+    }
+
+    impl Drop for MacVtHevcEncoder {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { prism_vt_enc_destroy(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+        }
     }
 }

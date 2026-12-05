@@ -283,7 +283,7 @@ mod mac_input {
         y: f64,
     }
 
-    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
     const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
     const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
@@ -293,18 +293,28 @@ mod mac_input {
     const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
     const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
-    const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
+    const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+
+    const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+    const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
     static LAST_X_BITS: AtomicU64 = AtomicU64::new(0);
     static LAST_Y_BITS: AtomicU64 = AtomicU64::new(0);
     static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
     static RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+    static MOD_FLAGS: AtomicU64 = AtomicU64::new(0);
+    static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+    static CLICK_COUNT: AtomicU64 = AtomicU64::new(1);
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayPixelsWide(display: u32) -> usize;
         fn CGDisplayPixelsHigh(display: u32) -> usize;
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
         fn CGEventCreateMouseEvent(
             source: *mut c_void,
             mouse_type: u32,
@@ -323,6 +333,8 @@ mod mac_input {
             wheel1: i32,
             wheel2: i32,
         ) -> *mut c_void;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
     }
 
@@ -349,6 +361,10 @@ mod mac_input {
             };
             LAST_X_BITS.store(pt.x.to_bits(), Ordering::Relaxed);
             LAST_Y_BITS.store(pt.y.to_bits(), Ordering::Relaxed);
+            let dragging = LEFT_DOWN.load(Ordering::Relaxed) || RIGHT_DOWN.load(Ordering::Relaxed);
+            if !dragging {
+                let _ = CGWarpMouseCursorPosition(pt);
+            }
             let ev_type = if LEFT_DOWN.load(Ordering::Relaxed) {
                 K_CG_EVENT_LEFT_MOUSE_DRAGGED
             } else if RIGHT_DOWN.load(Ordering::Relaxed) {
@@ -358,7 +374,8 @@ mod mac_input {
             };
             let ev = CGEventCreateMouseEvent(std::ptr::null_mut(), ev_type, pt, 0);
             if !ev.is_null() {
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CGEventSetFlags(ev, MOD_FLAGS.load(Ordering::Relaxed));
+                CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                 CFRelease(ev);
             }
         }
@@ -378,7 +395,7 @@ mod mac_input {
             LAST_Y_BITS.store(pt.y.to_bits(), Ordering::Relaxed);
             let ev = CGEventCreateMouseEvent(std::ptr::null_mut(), K_CG_EVENT_MOUSE_MOVED, pt, 0);
             if !ev.is_null() {
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                 CFRelease(ev);
             }
         }
@@ -409,31 +426,53 @@ mod mac_input {
             (MouseButton::Forward, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, 4),
             (MouseButton::Forward, false) => (K_CG_EVENT_OTHER_MOUSE_UP, 4),
         };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if matches!(button, MouseButton::Left) && pressed {
+            let prev = LAST_CLICK_MS.swap(now_ms, Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) <= 400 {
+                let c = (CLICK_COUNT.load(Ordering::Relaxed) + 1).min(3);
+                CLICK_COUNT.store(c, Ordering::Relaxed);
+            } else {
+                CLICK_COUNT.store(1, Ordering::Relaxed);
+            }
+        }
+        let click_state = if matches!(button, MouseButton::Left) {
+            CLICK_COUNT.load(Ordering::Relaxed) as i64
+        } else {
+            1
+        };
         unsafe {
-            let ev = CGEventCreateMouseEvent(std::ptr::null_mut(), ev_type, current_point(), btn_code);
+            let ev =
+                CGEventCreateMouseEvent(std::ptr::null_mut(), ev_type, current_point(), btn_code);
             if !ev.is_null() {
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+                CGEventSetFlags(ev, MOD_FLAGS.load(Ordering::Relaxed));
+                CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                 CFRelease(ev);
             }
         }
     }
 
     pub fn inject_mouse_wheel(dx: f32, dy: f32) {
-        let wy = (dy * 3.0).round() as i32;
-        let wx = (dx * 3.0).round() as i32;
+        let wy = (dy * 36.0).round() as i32;
+        let wx = (dx * 36.0).round() as i32;
         if wy == 0 && wx == 0 {
             return;
         }
         unsafe {
             let ev = CGEventCreateScrollWheelEvent(
                 std::ptr::null_mut(),
-                K_CG_SCROLL_EVENT_UNIT_LINE,
+                K_CG_SCROLL_EVENT_UNIT_PIXEL,
                 2,
                 wy,
                 wx,
             );
             if !ev.is_null() {
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CGEventSetFlags(ev, MOD_FLAGS.load(Ordering::Relaxed));
+                CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                 CFRelease(ev);
             }
         }
@@ -443,10 +482,26 @@ mod mac_input {
         let Some(vk) = scancode_to_mac_vk(scancode, extended) else {
             return;
         };
+        // Track active modifier flags so Cmd+C/V, Shift+letter, Option, Control work natively!
+        let mod_bit = match vk {
+            56 | 60 => Some(K_CG_EVENT_FLAG_MASK_SHIFT),
+            59 | 62 => Some(K_CG_EVENT_FLAG_MASK_CONTROL),
+            58 | 61 => Some(K_CG_EVENT_FLAG_MASK_ALTERNATE),
+            55 | 54 => Some(K_CG_EVENT_FLAG_MASK_COMMAND),
+            _ => None,
+        };
+        if let Some(bit) = mod_bit {
+            if pressed {
+                MOD_FLAGS.fetch_or(bit, Ordering::Relaxed);
+            } else {
+                MOD_FLAGS.fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
         unsafe {
             let ev = CGEventCreateKeyboardEvent(std::ptr::null_mut(), vk, pressed);
             if !ev.is_null() {
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CGEventSetFlags(ev, MOD_FLAGS.load(Ordering::Relaxed));
+                CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
                 CFRelease(ev);
             }
         }
