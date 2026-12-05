@@ -385,35 +385,37 @@ async fn run_session(
         }
     });
 
-    // Dedicated video decoder thread (tight capacity = 2 prevents queue bloat!)
+    // Dedicated video decoder thread (tight capacity = 2 prevents queue bloat; callback delivers decoded frames immediately!)
     let (enc_tx, enc_rx) = crossbeam_channel::bounded::<EncodedFrame>(2);
     let shared_dec = shared.clone();
     let wake_dec = wake_ui.clone();
     std::thread::spawn(move || {
-        let mut decoder = VideoDecoderEngine::new();
-        let mut dec_count = 0u32;
-        let mut win_start = Instant::now();
+        let dec_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let win_start = Arc::new(Mutex::new(Instant::now()));
+        let sh_cb = shared_dec.clone();
+        let wk_cb = wake_dec.clone();
+        let cnt_cb = dec_count.clone();
+        let win_cb = win_start.clone();
 
-        while let Ok(encoded) = enc_rx.recv() {
-            match decoder.decode(&encoded) {
-                Ok(frames) => {
-                    for f in frames {
-                        dec_count += 1;
-                        *shared_dec.latest_frame.lock() = Some(f);
-                        wake_dec();
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "Video decode error");
-                    shared_dec.set_toast(format!("解码提示: {e}"));
-                    wake_dec();
-                }
+        let on_frame: crate::decoder::FrameCallback = Arc::new(move |f| {
+            *sh_cb.latest_frame.lock() = Some(f);
+            wk_cb();
+            let c = cnt_cb.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut ws = win_cb.lock();
+            if ws.elapsed() >= Duration::from_secs(1) {
+                let fps = c as f32 / ws.elapsed().as_secs_f32().max(0.001);
+                sh_cb.stats.lock().decode_fps = fps;
+                cnt_cb.store(0, Ordering::Relaxed);
+                *ws = Instant::now();
             }
-            if win_start.elapsed() >= Duration::from_secs(1) {
-                let fps = dec_count as f32 / win_start.elapsed().as_secs_f32().max(0.001);
-                shared_dec.stats.lock().decode_fps = fps;
-                dec_count = 0;
-                win_start = Instant::now();
+        });
+
+        let mut decoder = VideoDecoderEngine::new(on_frame);
+        while let Ok(encoded) = enc_rx.recv() {
+            if let Err(e) = decoder.decode(&encoded) {
+                error!(error = %e, "Video decode error");
+                shared_dec.set_toast(format!("解码提示: {e}"));
+                wake_dec();
             }
         }
     });

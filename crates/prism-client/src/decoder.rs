@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use crossbeam_channel::{bounded, Receiver, Sender};
 use prism_proto::{EncodedFrame, LosslessTileDecoder, VideoCodec};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use tracing::info;
 
@@ -107,12 +107,16 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     None
 }
 
+pub type FrameCallback = Arc<dyn Fn(DecodedFrame) + Send + Sync>;
+
 /// Stateful client-side video decoder supporting:
 /// 1. Pure-Rust 100% Lossless RGB Tiles
 /// 2. Native Apple VideoToolbox hardware decoder on macOS (ZERO FFmpeg needed!)
-/// 3. FFmpeg 4:4:4 pipe decoder on Windows/Linux (and macOS fallback)
+/// 3. NVIDIA CUVID (`hevc_cuvid`) / FFmpeg slice-threaded zero-queue pipe decoder on Windows/Linux
 pub struct VideoDecoderEngine {
     ffmpeg_path: Option<PathBuf>,
+    has_hevc_cuvid: bool,
+    on_frame: FrameCallback,
     tile_decoder: LosslessTileDecoder,
     #[cfg(target_os = "macos")]
     vt_decoder: Option<crate::videotoolbox::VideoToolboxDecoder>,
@@ -124,9 +128,20 @@ pub struct VideoDecoderEngine {
 }
 
 impl VideoDecoderEngine {
-    pub fn new() -> Self {
+    pub fn new(on_frame: FrameCallback) -> Self {
+        let ffmpeg_path = find_ffmpeg();
+        let has_hevc_cuvid = if cfg!(windows) {
+            ffmpeg_path.as_ref().map(probe_hevc_cuvid).unwrap_or(false)
+        } else {
+            false
+        };
+        if has_hevc_cuvid {
+            info!("Detected NVIDIA RTX hevc_cuvid hardware decoder for ultra-low-latency playback");
+        }
         Self {
-            ffmpeg_path: find_ffmpeg(),
+            ffmpeg_path,
+            has_hevc_cuvid,
+            on_frame,
             tile_decoder: LosslessTileDecoder::new(),
             #[cfg(target_os = "macos")]
             vt_decoder: None,
@@ -138,8 +153,8 @@ impl VideoDecoderEngine {
         }
     }
 
-    /// Push an encoded frame and receive zero or more freshly decoded frames.
-    pub fn decode(&mut self, frame: &EncodedFrame) -> Result<Vec<DecodedFrame>> {
+    /// Push an encoded frame; decoded frames are delivered immediately via `on_frame` with zero queue stall.
+    pub fn decode(&mut self, frame: &EncodedFrame) -> Result<()> {
         match frame.codec {
             VideoCodec::LosslessRgbTile => {
                 self.pipe = None;
@@ -150,11 +165,12 @@ impl VideoDecoderEngine {
                 self.active_codec = Some(VideoCodec::LosslessRgbTile);
                 let (w, h) = self.tile_decoder.decode(&frame.data)?;
                 self.active_dims = (w, h);
-                Ok(vec![DecodedFrame::Rgba8 {
+                (self.on_frame)(DecodedFrame::Rgba8 {
                     width: w,
                     height: h,
                     rgba: self.tile_decoder.rgba.clone(),
-                }])
+                });
+                Ok(())
             }
             VideoCodec::Hevc444 | VideoCodec::H264_444 | VideoCodec::HevcHardware => {
                 // On macOS, prefer native Apple VideoToolbox hardware decoding (no FFmpeg required!)
@@ -170,8 +186,11 @@ impl VideoDecoderEngine {
                         }
                         if let Some(ref mut vt) = self.vt_decoder {
                             match vt.decode_annex_b(&frame.data) {
-                                Ok(Some(decoded)) => return Ok(vec![decoded]),
-                                Ok(None) => return Ok(Vec::new()),
+                                Ok(Some(decoded)) => {
+                                    (self.on_frame)(decoded);
+                                    return Ok(());
+                                }
+                                Ok(None) => return Ok(()),
                                 Err(e) => {
                                     tracing::warn!(
                                         error = %e,
@@ -196,35 +215,60 @@ impl VideoDecoderEngine {
                             "未找到 ffmpeg；请切换「HEVC 极速硬解 (Mac 免FFmpeg)」或「Lossless RGB (100%无损)」模式"
                         )
                     })?;
+                    let use_cuvid =
+                        self.has_hevc_cuvid && frame.codec == VideoCodec::HevcHardware;
                     self.pipe = Some(FfmpegPipeDecoder::spawn(
                         ff,
                         frame.codec,
                         frame.width,
                         frame.height,
+                        use_cuvid,
+                        self.on_frame.clone(),
                     )?);
                     self.active_codec = Some(frame.codec);
                     self.active_dims = (frame.width, frame.height);
                 }
 
                 if let Some(ref mut pipe) = self.pipe {
-                    pipe.push_packet(&frame.data)
-                } else {
-                    Ok(Vec::new())
+                    pipe.push_packet(&frame.data)?;
                 }
+                Ok(())
             }
         }
+    }
+}
+
+fn probe_hevc_cuvid(ffmpeg: &PathBuf) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-decoders"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).contains("hevc_cuvid")
+        }
+        _ => false,
     }
 }
 
 struct FfmpegPipeDecoder {
     child: Child,
     stdin: Option<ChildStdin>,
-    frame_rx: Receiver<DecodedFrame>,
     codec: VideoCodec,
 }
 
 impl FfmpegPipeDecoder {
-    fn spawn(ffmpeg: &PathBuf, codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
+    fn spawn(
+        ffmpeg: &PathBuf,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        use_cuvid: bool,
+        on_frame: FrameCallback,
+    ) -> Result<Self> {
         let in_fmt = match codec {
             VideoCodec::Hevc444 | VideoCodec::HevcHardware => "hevc",
             VideoCodec::H264_444 => "h264",
@@ -240,14 +284,18 @@ impl FfmpegPipeDecoder {
             "nobuffer+discardcorrupt",
             "-flags",
             "low_delay",
-            "-thread_type",
-            "slice",
-            "-threads",
-            "4",
             "-probesize",
             "131072",
             "-analyzeduration",
             "0",
+        ]);
+        if use_cuvid {
+            // NVIDIA RTX hardware NVDEC (~1ms decode latency, zero CPU load!)
+            cmd.args(["-c:v", "hevc_cuvid", "-surfaces", "4"]);
+        } else {
+            cmd.args(["-thread_type", "slice", "-threads", "8"]);
+        }
+        cmd.args([
             "-f",
             in_fmt,
             "-i",
@@ -285,9 +333,7 @@ impl FfmpegPipeDecoder {
             }
         });
 
-        let (frame_tx, frame_rx): (Sender<DecodedFrame>, Receiver<DecodedFrame>) = bounded(4);
         let plane_size = (width as usize) * (height as usize);
-
         thread::spawn(move || {
             let mut stdout = stdout;
             loop {
@@ -300,34 +346,28 @@ impl FfmpegPipeDecoder {
                 {
                     break;
                 }
-                let frame = DecodedFrame::Yuv444 {
+                // Immediately push decoded frame to renderer & wake UI (zero channel polling lag!)
+                on_frame(DecodedFrame::Yuv444 {
                     width,
                     height,
                     y,
                     u,
                     v,
-                };
-                // Keep freshest frame; drop oldest if renderer is momentarily busy
-                if frame_tx.try_send(frame).is_err() {
-                    let _ = frame_rx_drop_hint();
-                }
+                });
             }
         });
 
-        info!(?codec, width, height, "FFmpeg 4:4:4 decoder started");
+        info!(?codec, width, height, use_cuvid, "FFmpeg zero-queue decoder started");
         Ok(Self {
             child,
             stdin: Some(stdin),
-            frame_rx,
             codec,
         })
     }
 
-    fn push_packet(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>> {
+    fn push_packet(&mut self, data: &[u8]) -> Result<()> {
         if let Some(ref mut stdin) = self.stdin {
             stdin.write_all(data).context("write bitstream to ffmpeg decoder")?;
-            // Append an Access Unit Delimiter (AUD) so FFmpeg's raw Annex-B parser
-            // immediately flushes the current frame instead of holding it until Frame N+1 arrives!
             match self.codec {
                 VideoCodec::Hevc444 | VideoCodec::HevcHardware => {
                     const HEVC_AUD: [u8; 7] = [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
@@ -341,23 +381,9 @@ impl FfmpegPipeDecoder {
             }
             stdin.flush()?;
         }
-        let mut out = Vec::new();
-        // Wait briefly for FFmpeg to finish decoding this frame so idle/sparse desktop updates
-        // are displayed immediately instead of sitting unread in frame_rx until the next packet!
-        if let Ok(first) = self
-            .frame_rx
-            .recv_timeout(std::time::Duration::from_millis(12))
-        {
-            out.push(first);
-        }
-        while let Ok(f) = self.frame_rx.try_recv() {
-            out.push(f);
-        }
-        Ok(out)
+        Ok(())
     }
 }
-
-fn frame_rx_drop_hint() {}
 
 impl Drop for FfmpegPipeDecoder {
     fn drop(&mut self) {
