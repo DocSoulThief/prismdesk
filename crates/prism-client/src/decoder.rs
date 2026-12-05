@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
-use tracing::{debug, info};
+use tracing::info;
 
 /// Decoded frame ready for direct GPU upload in `wgpu`.
 #[derive(Debug, Clone)]
@@ -220,6 +220,7 @@ struct FfmpegPipeDecoder {
     child: Child,
     stdin: Option<ChildStdin>,
     frame_rx: Receiver<DecodedFrame>,
+    codec: VideoCodec,
 }
 
 impl FfmpegPipeDecoder {
@@ -236,11 +237,15 @@ impl FfmpegPipeDecoder {
             "-loglevel",
             "warning",
             "-fflags",
-            "nobuffer",
+            "nobuffer+discardcorrupt",
             "-flags",
             "low_delay",
+            "-thread_type",
+            "slice",
+            "-threads",
+            "4",
             "-probesize",
-            "32768",
+            "131072",
             "-analyzeduration",
             "0",
             "-f",
@@ -248,7 +253,7 @@ impl FfmpegPipeDecoder {
             "-i",
             "pipe:0",
             "-vf",
-            "format=yuv444p",
+            "scale=out_range=full:out_color_matrix=bt709,format=yuv444p",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -276,7 +281,7 @@ impl FfmpegPipeDecoder {
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
-                debug!(target: "ffmpeg_dec", "{line}");
+                tracing::warn!(target: "ffmpeg_dec", "{line}");
             }
         });
 
@@ -314,15 +319,37 @@ impl FfmpegPipeDecoder {
             child,
             stdin: Some(stdin),
             frame_rx,
+            codec,
         })
     }
 
     fn push_packet(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>> {
         if let Some(ref mut stdin) = self.stdin {
             stdin.write_all(data).context("write bitstream to ffmpeg decoder")?;
+            // Append an Access Unit Delimiter (AUD) so FFmpeg's raw Annex-B parser
+            // immediately flushes the current frame instead of holding it until Frame N+1 arrives!
+            match self.codec {
+                VideoCodec::Hevc444 | VideoCodec::HevcHardware => {
+                    const HEVC_AUD: [u8; 7] = [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
+                    stdin.write_all(&HEVC_AUD)?;
+                }
+                VideoCodec::H264_444 => {
+                    const H264_AUD: [u8; 6] = [0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
+                    stdin.write_all(&H264_AUD)?;
+                }
+                VideoCodec::LosslessRgbTile => {}
+            }
             stdin.flush()?;
         }
         let mut out = Vec::new();
+        // Wait briefly for FFmpeg to finish decoding this frame so idle/sparse desktop updates
+        // are displayed immediately instead of sitting unread in frame_rx until the next packet!
+        if let Ok(first) = self
+            .frame_rx
+            .recv_timeout(std::time::Duration::from_millis(12))
+        {
+            out.push(first);
+        }
         while let Ok(f) = self.frame_rx.try_recv() {
             out.push(f);
         }

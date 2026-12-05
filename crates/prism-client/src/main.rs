@@ -979,15 +979,29 @@ impl ApplicationHandler<UserEvent> for PrismApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                // On Windows, when host service is running, hide cleanly to system tray instead of killing remote access!
-                #[cfg(windows)]
-                if self.host_mgr.running && !self.is_connected() {
-                    if let Some(ref gpu) = self.gpu {
-                        gpu.window.set_visible(false);
-                        return;
+                // Clicking 'X' always minimizes/hides cleanly to system tray (keeps background host service alive!).
+                // Users can fully exit via the Windows system tray right-click menu or macOS Cmd+Q.
+                if self.is_connected() {
+                    self.user_disconnected = true;
+                    self.was_connected = false;
+                    self.reconnect_attempts = 0;
+                    self.toggle_relative_mouse(false);
+                    self.form.privacy_screen = false;
+                    self.shared.disconnect();
+                    if let Some(ref mut g) = self.gpu {
+                        g.video_renderer.has_frame = false;
                     }
                 }
-                self.shared.disconnect();
+                #[cfg(windows)]
+                if let Some(ref gpu) = self.gpu {
+                    gpu.window.set_visible(false);
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(ref gpu) = self.gpu {
+                    gpu.window.set_minimized(true);
+                    return;
+                }
                 self.host_mgr.stop();
                 event_loop.exit();
             }
