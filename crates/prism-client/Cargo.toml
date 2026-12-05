@@ -37,3 +37,6 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 prism-host = { path = "../prism-host" }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

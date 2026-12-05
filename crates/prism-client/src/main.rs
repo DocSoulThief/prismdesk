@@ -823,7 +823,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
         )
         .ok();
         let attrs = Window::default_attributes()
-            .with_title("PrismDesk v0.9.0 · 4:4:4 原画远程控制")
+            .with_title("PrismDesk v1.0.0 · 4:4:4 原画远程控制")
             .with_window_icon(win_icon)
             .with_inner_size(LogicalSize::new(1240.0, 760.0))
             .with_visible(!self.args.minimized);
@@ -999,7 +999,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(ref gpu) = self.gpu {
-                    gpu.window.set_minimized(true);
+                    gpu.window.set_visible(false);
                     return;
                 }
                 self.host_mgr.stop();
@@ -1225,6 +1225,7 @@ fn acquire_windows_single_instance() -> Option<isize> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Restore existing window (even if hidden in Windows system tray!)
             for title in [
+                "PrismDesk v1.0.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.9.0 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.8.4 · 4:4:4 原画远程控制\0",
                 "PrismDesk v0.8.3 · 4:4:4 原画远程控制\0",
@@ -1356,6 +1357,21 @@ fn main() -> Result<()> {
         let p_exit = proxy.clone();
         tray::spawn_windows_tray(
             move || {
+                let _ = p_show.send_event(UserEvent::TrayShow);
+            },
+            move || {
+                let _ = p_exit.send_event(UserEvent::TrayExit);
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let p_show = proxy.clone();
+        let p_exit = proxy.clone();
+        tray::init_macos_menu_bar_tray(
+            move || {
+                tray::activate_macos_app();
                 let _ = p_show.send_event(UserEvent::TrayShow);
             },
             move || {

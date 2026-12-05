@@ -319,7 +319,7 @@ async fn handle_client_session(
                 color_space: prism_proto::ColorSpace::Bgra8,
                 available_codecs: caps.available_codecs.clone(),
                 monitors,
-                audio_available: cfg!(windows),
+                audio_available: cfg!(any(windows, target_os = "macos")),
             }),
         )
         .await;
@@ -381,7 +381,7 @@ async fn handle_client_session(
                             color_space: prism_proto::ColorSpace::Bgra8,
                             available_codecs: caps.available_codecs.clone(),
                             monitors,
-                            audio_available: cfg!(windows),
+                            audio_available: cfg!(any(windows, target_os = "macos")),
                         }),
                     )
                     .await;
@@ -407,7 +407,7 @@ async fn handle_client_session(
                                 color_space: prism_proto::ColorSpace::Bgra8,
                                 available_codecs: caps.available_codecs.clone(),
                                 monitors,
-                                audio_available: cfg!(windows),
+                                audio_available: cfg!(any(windows, target_os = "macos")),
                             }),
                         )
                         .await;
@@ -443,7 +443,7 @@ async fn handle_client_session(
             color_space,
             available_codecs: caps.available_codecs.clone(),
             monitors,
-            audio_available: cfg!(windows),
+            audio_available: cfg!(any(windows, target_os = "macos")),
         }),
     )
     .await?;
@@ -1155,9 +1155,33 @@ fn generate_password() -> String {
 }
 
 fn host_machine_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Windows-Host".to_string())
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        if !name.trim().is_empty() {
+            return name;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        if !name.trim().is_empty() {
+            return name;
+        }
+    }
+    if cfg!(target_os = "macos") {
+        "Mac".to_string()
+    } else {
+        "Windows-Host".to_string()
+    }
 }
 
 /// Prevent Windows idle display-off / sleep during a remote session and wake a dark monitor.

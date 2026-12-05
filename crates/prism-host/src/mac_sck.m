@@ -1,17 +1,66 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreAudio/CoreAudio.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <pthread.h>
 #import <stdint.h>
 #import <stdlib.h>
 #import <string.h>
 
+// Global lock-protected stereo 48kHz i16 audio ring buffer fed by ScreenCaptureKit SCStreamOutputTypeAudio
+#define PRISM_AUDIO_RING_CAP (48000 * 2) // 1 second of 48kHz stereo i16 samples
+static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
+static int16_t g_audio_ring[PRISM_AUDIO_RING_CAP];
+static size_t g_audio_rpos = 0;
+static size_t g_audio_wpos = 0;
+static size_t g_audio_count = 0;
+
+static void prism_audio_ring_push(const int16_t* samples, size_t count) {
+    if (!samples || count == 0) return;
+    pthread_mutex_lock(&g_audio_lock);
+    for (size_t i = 0; i < count; i++) {
+        g_audio_ring[g_audio_wpos] = samples[i];
+        g_audio_wpos = (g_audio_wpos + 1) % PRISM_AUDIO_RING_CAP;
+        if (g_audio_count < PRISM_AUDIO_RING_CAP) {
+            g_audio_count++;
+        } else {
+            g_audio_rpos = (g_audio_rpos + 1) % PRISM_AUDIO_RING_CAP;
+        }
+    }
+    pthread_mutex_unlock(&g_audio_lock);
+}
+
+int prism_sck_pop_audio(int16_t* dst, int max_samples) {
+    if (!dst || max_samples <= 0) return 0;
+    pthread_mutex_lock(&g_audio_lock);
+    size_t n = (size_t)max_samples;
+    if (n > g_audio_count) n = g_audio_count;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = g_audio_ring[g_audio_rpos];
+        g_audio_rpos = (g_audio_rpos + 1) % PRISM_AUDIO_RING_CAP;
+    }
+    g_audio_count -= n;
+    pthread_mutex_unlock(&g_audio_lock);
+    return (int)n;
+}
+
+static void prism_audio_ring_clear(void) {
+    pthread_mutex_lock(&g_audio_lock);
+    g_audio_rpos = 0;
+    g_audio_wpos = 0;
+    g_audio_count = 0;
+    pthread_mutex_unlock(&g_audio_lock);
+}
+
 @interface PrismSckSession : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     SCStream* _stream;
-    dispatch_queue_t _queue;
+    dispatch_queue_t _videoQueue;
+    dispatch_queue_t _audioQueue;
     pthread_mutex_t _lock;
     uint8_t* _buf;
     size_t _bufCap;
@@ -19,6 +68,8 @@
     uint32_t _height;
     uint64_t _seq;
     int _stopped;
+    IOPMAssertionID _sleepAssertion;
+    int _hasSleepAssertion;
 }
 @end
 
@@ -34,7 +85,10 @@
         _height = 0;
         _seq = 0;
         _stopped = 0;
-        _queue = dispatch_queue_create("com.prismdesk.sck.capture", DISPATCH_QUEUE_SERIAL);
+        _sleepAssertion = 0;
+        _hasSleepAssertion = 0;
+        _videoQueue = dispatch_queue_create("com.prismdesk.sck.video", DISPATCH_QUEUE_SERIAL);
+        _audioQueue = dispatch_queue_create("com.prismdesk.sck.audio", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
@@ -50,10 +104,103 @@
     pthread_mutex_destroy(&_lock);
 }
 
+- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const AudioStreamBasicDescription* asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd || asbd->mChannelsPerFrame == 0) return;
+
+    CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (numFrames <= 0 || numFrames > 8192) return;
+
+    // Extract AudioBufferList (handles both non-interleaved Float32 & interleaved Float32/Int16)
+    size_t ablSize = 0;
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, &ablSize, NULL, 0, NULL, NULL, 0, NULL);
+    if (ablSize == 0 || ablSize > 4096) return;
+
+    uint8_t ablStorage[4096];
+    AudioBufferList* abl = (AudioBufferList*)ablStorage;
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        abl,
+        ablSize,
+        kCFAllocatorDefault,
+        kCFAllocatorDefault,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &blockBuf
+    );
+    if (st != noErr) {
+        if (blockBuf) CFRelease(blockBuf);
+        return;
+    }
+
+    int isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    int isNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    int16_t tmp[4096];
+    size_t outIdx = 0;
+
+    if (isFloat && isNonInterleaved && abl->mNumberBuffers >= 1) {
+        const float* ch0 = (const float*)abl->mBuffers[0].mData;
+        const float* ch1 = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
+            ? (const float*)abl->mBuffers[1].mData
+            : ch0;
+        if (ch0) {
+            CMItemCount maxF = (CMItemCount)(abl->mBuffers[0].mDataByteSize / sizeof(float));
+            if (numFrames > maxF) numFrames = maxF;
+            for (CMItemCount i = 0; i < numFrames; i++) {
+                float l = ch0[i];
+                float r = ch1[i];
+                if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
+                if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
+                tmp[outIdx++] = (int16_t)(l * 32767.0f);
+                tmp[outIdx++] = (int16_t)(r * 32767.0f);
+                if (outIdx >= 4094) {
+                    prism_audio_ring_push(tmp, outIdx);
+                    outIdx = 0;
+                }
+            }
+        }
+    } else if (isFloat && !isNonInterleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+        const float* src = (const float*)abl->mBuffers[0].mData;
+        uint32_t ch = asbd->mChannelsPerFrame;
+        CMItemCount maxF = (CMItemCount)(abl->mBuffers[0].mDataByteSize / (sizeof(float) * ch));
+        if (numFrames > maxF) numFrames = maxF;
+        for (CMItemCount i = 0; i < numFrames; i++) {
+            float l = src[i * ch];
+            float r = (ch >= 2) ? src[i * ch + 1] : l;
+            if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
+            if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
+            tmp[outIdx++] = (int16_t)(l * 32767.0f);
+            tmp[outIdx++] = (int16_t)(r * 32767.0f);
+            if (outIdx >= 4094) {
+                prism_audio_ring_push(tmp, outIdx);
+                outIdx = 0;
+            }
+        }
+    }
+
+    if (outIdx > 0) {
+        prism_audio_ring_push(tmp, outIdx);
+    }
+    if (blockBuf) CFRelease(blockBuf);
+}
+
 - (void)stream:(SCStream*)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
     (void)stream;
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) {
+            [self handleAudioSampleBuffer:sampleBuffer];
+            return;
+        }
+    }
     if (type != SCStreamOutputTypeScreen) {
         return;
     }
@@ -118,7 +265,6 @@ void* prism_sck_start(
 ) {
     @autoreleasepool {
         if (@available(macOS 12.3, *)) {
-            // Ensure WindowServer connection is active
             (void)CGMainDisplayID();
             bool preflight = CGPreflightScreenCaptureAccess();
             if (!preflight) {
@@ -171,7 +317,6 @@ void* prism_sck_start(
             uint32_t capH = (uint32_t)rawH;
             if (capW < 640) capW = 640;
             if (capH < 480) capH = 480;
-            // Ensure even dimensions for hardware HEVC encoders
             capW = capW & ~1u;
             capH = capH & ~1u;
 
@@ -181,21 +326,54 @@ void* prism_sck_start(
             cfg.height = capH;
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.minimumFrameInterval = CMTimeMake(1, 60);
-            cfg.showsCursor = YES;
+            // Hide host cursor from video so Windows client renders 0ms native local hardware cursor!
+            cfg.showsCursor = NO;
             cfg.queueDepth = 3;
+
+            int audio_enabled = 0;
+            if (@available(macOS 13.0, *)) {
+                cfg.capturesAudio = YES;
+                cfg.excludesCurrentProcessAudio = YES;
+                cfg.sampleRate = 48000;
+                cfg.channelCount = 2;
+                audio_enabled = 1;
+            }
+
+            prism_audio_ring_clear();
 
             PrismSckSession* session = [[PrismSckSession alloc] init];
             session->_width = capW;
             session->_height = capH;
 
+            // Keep Mac display awake during active remote session (matches Windows SetThreadExecutionState!)
+            IOPMAssertionID aid = 0;
+            if (IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                    kIOPMAssertionLevelOn,
+                    CFSTR("PrismDesk Active Remote Desktop Session"),
+                    &aid) == kIOReturnSuccess) {
+                session->_sleepAssertion = aid;
+                session->_hasSleepAssertion = 1;
+            }
+
             SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:session];
             NSError* addErr = nil;
-            if (![stream addStreamOutput:session type:SCStreamOutputTypeScreen sampleHandlerQueue:session->_queue error:&addErr]) {
+            if (![stream addStreamOutput:session type:SCStreamOutputTypeScreen sampleHandlerQueue:session->_videoQueue error:&addErr]) {
                 if (err_buf && err_cap > 0) {
                     snprintf(err_buf, err_cap, "addStreamOutput err=%s",
                              addErr ? [[addErr localizedDescription] UTF8String] : "unknown");
                 }
+                if (session->_hasSleepAssertion) {
+                    IOPMAssertionRelease(session->_sleepAssertion);
+                    session->_hasSleepAssertion = 0;
+                }
                 return NULL;
+            }
+            if (audio_enabled) {
+                if (@available(macOS 13.0, *)) {
+                    NSError* audErr = nil;
+                    [stream addStreamOutput:session type:SCStreamOutputTypeAudio sampleHandlerQueue:session->_audioQueue error:&audErr];
+                }
             }
             session->_stream = stream;
 
@@ -211,6 +389,10 @@ void* prism_sck_start(
                     snprintf(err_buf, err_cap, "startCapture wait=%ld err=%s",
                              startWait,
                              startErr ? [[startErr localizedDescription] UTF8String] : "unknown");
+                }
+                if (session->_hasSleepAssertion) {
+                    IOPMAssertionRelease(session->_sleepAssertion);
+                    session->_hasSleepAssertion = 0;
                 }
                 return NULL;
             }
@@ -259,6 +441,10 @@ void prism_sck_stop(void* handle) {
     if (!handle) return;
     @autoreleasepool {
         PrismSckSession* session = (PrismSckSession*)CFBridgingRelease(handle);
+        if (session->_hasSleepAssertion) {
+            IOPMAssertionRelease(session->_sleepAssertion);
+            session->_hasSleepAssertion = 0;
+        }
         if (session->_stream) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             [session->_stream stopCaptureWithCompletionHandler:^(NSError* error) {
@@ -269,5 +455,22 @@ void prism_sck_stop(void* handle) {
             dispatch_semaphore_wait(sem, timeout);
             session->_stream = nil;
         }
+        prism_audio_ring_clear();
+    }
+}
+
+/// Detect current macOS system cursor shape for 0ms client-side local hardware cursor rendering.
+/// Codes match prism_proto::CursorShapeKind (0=Default, 1=Pointer, 2=Text, 3=Crosshair, 5=ResizeNs, 6=ResizeEw, 11=NotAllowed).
+int prism_mac_cursor_shape(void) {
+    @autoreleasepool {
+        NSCursor* cur = [NSCursor currentSystemCursor];
+        if (!cur) return 0;
+        if ([cur isEqual:[NSCursor IBeamCursor]]) return 2;
+        if ([cur isEqual:[NSCursor pointingHandCursor]]) return 1;
+        if ([cur isEqual:[NSCursor crosshairCursor]]) return 3;
+        if ([cur isEqual:[NSCursor resizeUpDownCursor]] || [cur isEqual:[NSCursor resizeUpCursor]] || [cur isEqual:[NSCursor resizeDownCursor]]) return 5;
+        if ([cur isEqual:[NSCursor resizeLeftRightCursor]] || [cur isEqual:[NSCursor resizeLeftCursor]] || [cur isEqual:[NSCursor resizeRightCursor]]) return 6;
+        if ([cur isEqual:[NSCursor operationNotAllowedCursor]]) return 11;
+        return 0;
     }
 }

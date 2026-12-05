@@ -14,15 +14,43 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     {
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
+            fn CGGetActiveDisplayList(
+                max_displays: u32,
+                active_displays: *mut u32,
+                display_count: *mut u32,
+            ) -> i32;
             fn CGMainDisplayID() -> u32;
             fn CGDisplayPixelsWide(display: u32) -> usize;
             fn CGDisplayPixelsHigh(display: u32) -> usize;
         }
+        let mut ids = [0u32; 8];
+        let mut count = 0u32;
+        let main_id = unsafe { CGMainDisplayID() };
+        let rc = unsafe { CGGetActiveDisplayList(8, ids.as_mut_ptr(), &mut count) };
+        if rc == 0 && count > 0 {
+            let mut out = Vec::with_capacity(count as usize);
+            for (idx, &d) in ids[..count as usize].iter().enumerate() {
+                let w = unsafe { CGDisplayPixelsWide(d) }.max(640) as u32;
+                let h = unsafe { CGDisplayPixelsHigh(d) }.max(480) as u32;
+                let primary = d == main_id;
+                out.push(MonitorInfo {
+                    index: idx as u32,
+                    name: if primary {
+                        format!("Mac 主屏 ({w}×{h})")
+                    } else {
+                        format!("Mac 显示器 {} ({w}×{h})", idx + 1)
+                    },
+                    width: w,
+                    height: h,
+                    is_primary: primary,
+                });
+            }
+            return out;
+        }
         let (w, h) = unsafe {
-            let d = CGMainDisplayID();
             (
-                CGDisplayPixelsWide(d).max(640) as u32,
-                CGDisplayPixelsHigh(d).max(480) as u32,
+                CGDisplayPixelsWide(main_id).max(640) as u32,
+                CGDisplayPixelsHigh(main_id).max(480) as u32,
             )
         };
         vec![MonitorInfo {
@@ -166,7 +194,22 @@ pub fn detect_host_cursor_shape() -> prism_proto::CursorShapeKind {
     {
         win_impl::detect_cursor_shape()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn prism_mac_cursor_shape() -> i32;
+        }
+        match unsafe { prism_mac_cursor_shape() } {
+            1 => prism_proto::CursorShapeKind::Pointer,
+            2 => prism_proto::CursorShapeKind::Text,
+            3 => prism_proto::CursorShapeKind::Crosshair,
+            5 => prism_proto::CursorShapeKind::ResizeNs,
+            6 => prism_proto::CursorShapeKind::ResizeEw,
+            11 => prism_proto::CursorShapeKind::NotAllowed,
+            _ => prism_proto::CursorShapeKind::Default,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         prism_proto::CursorShapeKind::Default
     }

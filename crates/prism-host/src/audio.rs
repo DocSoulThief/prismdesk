@@ -22,10 +22,78 @@ pub fn spawn_audio_capture(
         });
         true
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(move || {
+            mac_impl::capture_loop(running, enabled, low_bw, tx);
+        });
+        true
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (running, enabled, low_bw, tx);
         false
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_impl {
+    use prism_proto::{compress_pcm_i16, compress_pcm_low_bandwidth_i16, AudioFrame};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::sync::mpsc;
+
+    extern "C" {
+        fn prism_sck_pop_audio(dst: *mut i16, max_samples: i32) -> i32;
+    }
+
+    pub fn capture_loop(
+        running: Arc<AtomicBool>,
+        enabled: Arc<AtomicBool>,
+        low_bw: Arc<AtomicBool>,
+        tx: mpsc::Sender<AudioFrame>,
+    ) {
+        const SAMPLE_RATE: u32 = 48_000;
+        const TARGET_STEREO_SAMPLES: usize = 960 * 2; // 20ms stereo @ 48kHz
+        let mut accum: Vec<i16> = Vec::with_capacity(TARGET_STEREO_SAMPLES * 2);
+        let mut scratch = [0i16; 2048];
+
+        while running.load(Ordering::Relaxed) {
+            let n = unsafe { prism_sck_pop_audio(scratch.as_mut_ptr(), scratch.len() as i32) };
+            if n > 0 {
+                if enabled.load(Ordering::Relaxed) {
+                    accum.extend_from_slice(&scratch[..n as usize]);
+                    while accum.len() >= TARGET_STEREO_SAMPLES {
+                        let chunk: Vec<i16> = accum.drain(..TARGET_STEREO_SAMPLES).collect();
+                        let has_signal = chunk.iter().any(|&s| s.abs() > 8);
+                        if has_signal {
+                            let enc = if low_bw.load(Ordering::Relaxed) {
+                                compress_pcm_low_bandwidth_i16(&chunk, 2)
+                            } else {
+                                compress_pcm_i16(&chunk)
+                            };
+                            if let Ok(compressed_pcm) = enc {
+                                let ts = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_micros() as u64;
+                                let _ = tx.try_send(AudioFrame {
+                                    sample_rate: SAMPLE_RATE,
+                                    channels: 2,
+                                    timestamp_us: ts,
+                                    compressed_pcm,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    accum.clear();
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
     }
 }
 

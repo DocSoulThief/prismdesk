@@ -292,3 +292,44 @@ where
         Shell_NotifyIconW(NIM_DELETE, &mut nid);
     });
 }
+
+#[cfg(target_os = "macos")]
+pub fn init_macos_menu_bar_tray<F1, F2>(on_show: F1, on_exit: F2)
+where
+    F1: Fn() + Send + Sync + 'static,
+    F2: Fn() + Send + Sync + 'static,
+{
+    use std::sync::OnceLock;
+    static ON_SHOW: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    static ON_EXIT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    let _ = ON_SHOW.set(Box::new(on_show));
+    let _ = ON_EXIT.set(Box::new(on_exit));
+
+    extern "C" fn tramp_show() {
+        if let Some(cb) = ON_SHOW.get() {
+            cb();
+        }
+    }
+    extern "C" fn tramp_exit() {
+        if let Some(cb) = ON_EXIT.get() {
+            cb();
+        }
+    }
+    extern "C" {
+        fn prism_mac_tray_init(on_show: extern "C" fn(), on_exit: extern "C" fn());
+    }
+    unsafe {
+        prism_mac_tray_init(tramp_show, tramp_exit);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn activate_macos_app() {
+    extern "C" {
+        fn prism_mac_activate_app();
+    }
+    unsafe {
+        prism_mac_activate_app();
+    }
+}
