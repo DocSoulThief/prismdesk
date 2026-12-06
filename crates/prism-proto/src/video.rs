@@ -42,6 +42,9 @@ pub enum ColorSpace {
     Bgra8 = 2,
 }
 
+/// Maximum payload for one frame on a reliable video stream.
+pub const MAX_VIDEO_FRAME_SIZE: usize = 32 * 1024 * 1024;
+
 pub const FLAG_KEYFRAME: u8 = 1 << 0;
 pub const FLAG_FULL_REFRESH: u8 = 1 << 1;
 

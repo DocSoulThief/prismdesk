@@ -13,7 +13,7 @@ use prism_proto::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -41,9 +41,21 @@ pub struct TelemetryStats {
     pub host_fps: f32,
     pub decode_fps: f32,
     pub bitrate_kbps: u32,
-    pub capture_ms: f32,
-    pub encode_ms: f32,
+    pub capture_ms: Option<f32>,
+    pub encode_ms: Option<f32>,
+    pub first_decode_ms: Option<f32>,
+    pub decode_to_present_ms: Option<f32>,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub pixel_format: &'static str,
+    pub color_range: &'static str,
+    pub upload_ms: Option<f32>,
     pub transport: Option<TransportMode>,
+}
+
+pub struct ReadyFrame {
+    pub frame: DecodedFrame,
+    pub decoded_at: Instant,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -70,7 +82,7 @@ pub struct FileTransferProgress {
 pub struct SharedSessionState {
     pub conn_state: Mutex<ConnectionState>,
     pub stats: Mutex<TelemetryStats>,
-    pub latest_frame: Mutex<Option<DecodedFrame>>,
+    pub latest_frame: Mutex<Option<ReadyFrame>>,
     pub ctrl_tx: Mutex<Option<mpsc::UnboundedSender<ControlMessage>>>,
     pub file_tx: Mutex<Option<mpsc::UnboundedSender<PathBuf>>>,
     pub disconnect_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -248,6 +260,12 @@ async fn run_session(
         "Connected to PrismDesk host"
     );
 
+    *shared.latest_frame.lock() = None;
+    *shared.stats.lock() = TelemetryStats {
+        transport: Some(transport),
+        ..TelemetryStats::default()
+    };
+
     *shared.conn_state.lock() = ConnectionState::Connected {
         host_name: auth_resp.host_name,
         transport,
@@ -258,7 +276,6 @@ async fn run_session(
         monitors: auth_resp.monitors,
         audio_available: auth_resp.audio_available,
     };
-    shared.stats.lock().transport = Some(transport);
     wake_ui();
 
     // Control outbound channel
@@ -385,35 +402,72 @@ async fn run_session(
         }
     });
 
-    // Dedicated video decoder thread (tight capacity = 2 prevents queue bloat; callback delivers decoded frames immediately!)
-    let (enc_tx, enc_rx) = crossbeam_channel::bounded::<EncodedFrame>(2);
+    // Decode on a dedicated thread and publish the newest completed frame.
+    // Bounded async mpsc queue (capacity = 2) applies backpressure to the QUIC video stream
+    // without ever blocking a Tokio worker thread needed by control/input/ping tasks.
+    let (enc_tx, mut enc_rx) = mpsc::channel::<EncodedFrame>(2);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shared_dec = shared.clone();
     let wake_dec = wake_ui.clone();
-    std::thread::spawn(move || {
-        let dec_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let win_start = Arc::new(Mutex::new(Instant::now()));
+    let decoder_alive = session_alive.clone();
+    let decoder_thread = std::thread::spawn(move || {
         let sh_cb = shared_dec.clone();
         let wk_cb = wake_dec.clone();
-        let cnt_cb = dec_count.clone();
-        let win_cb = win_start.clone();
+        let first_input_at = Arc::new(OnceLock::<Instant>::new());
+        let first_input_for_callback = first_input_at.clone();
+        let first_frame = OnceLock::new();
+        let fps_window = Mutex::new((Instant::now(), 0u32));
 
-        let on_frame: crate::decoder::FrameCallback = Arc::new(move |f| {
-            *sh_cb.latest_frame.lock() = Some(f);
-            wk_cb();
-            let c = cnt_cb.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut ws = win_cb.lock();
-            if ws.elapsed() >= Duration::from_secs(1) {
-                let fps = c as f32 / ws.elapsed().as_secs_f32().max(0.001);
-                sh_cb.stats.lock().decode_fps = fps;
-                cnt_cb.store(0, Ordering::Relaxed);
-                *ws = Instant::now();
+        let on_frame: crate::decoder::FrameCallback = Arc::new(move |frame| {
+            if !decoder_alive.load(Ordering::Relaxed) {
+                return;
             }
+            let decoded_at = Instant::now();
+            let (fw, fh, pix_fmt, col_range) = match &frame {
+                DecodedFrame::Yuv444 { width, height, .. } => {
+                    (*width, *height, "YUV444 (4:4:4)", "BT.709 Full (0–255)")
+                }
+                DecodedFrame::Rgba8 { width, height, .. } => {
+                    (*width, *height, "RGBA8 无损", "sRGB Full (0–255)")
+                }
+                DecodedFrame::Bgra8 { width, height, .. } => {
+                    (*width, *height, "BGRA8 原生", "sRGB Full (0–255)")
+                }
+            };
+            {
+                let mut st = sh_cb.stats.lock();
+                st.frame_width = fw;
+                st.frame_height = fh;
+                st.pixel_format = pix_fmt;
+                st.color_range = col_range;
+            }
+            publish_ready_frame(&sh_cb.latest_frame, ReadyFrame { frame, decoded_at });
+
+            first_frame.get_or_init(|| {
+                if let Some(started_at) = first_input_for_callback.get() {
+                    let ms = decoded_at.duration_since(*started_at).as_secs_f32() * 1000.0;
+                    sh_cb.stats.lock().first_decode_ms = Some(ms);
+                    info!(first_decode_ms = ms, "Decoded the first video frame");
+                }
+            });
+            {
+                let mut window = fps_window.lock();
+                window.1 += 1;
+                let elapsed = window.0.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    sh_cb.stats.lock().decode_fps = window.1 as f32 / elapsed.as_secs_f32();
+                    *window = (decoded_at, 0);
+                }
+            }
+            wk_cb();
         });
 
         let mut decoder = VideoDecoderEngine::new(on_frame);
-        while let Ok(encoded) = enc_rx.recv() {
+        while let Some(encoded) = enc_rx.blocking_recv() {
+            first_input_at.get_or_init(Instant::now);
             if let Err(e) = decoder.decode(&encoded) {
                 error!(error = %e, "Video decode error");
+                shared_dec.send_control(ControlMessage::RequestKeyFrame);
                 shared_dec.set_toast(format!("解码提示: {e}"));
                 wake_dec();
             }
@@ -427,59 +481,80 @@ async fn run_session(
     let muted_flag = shared.audio_muted.clone();
     let shared_uni = shared.clone();
     let wake_uni = wake_ui.clone();
+    let mut shutdown_uni = shutdown_rx.clone();
     let uni_task = tokio::spawn(async move {
-        while let Ok(uni) = conn_uni.accept_uni().await {
+        loop {
+            let uni = tokio::select! {
+                _ = shutdown_uni.changed() => break,
+                res = conn_uni.accept_uni() => match res {
+                    Ok(u) => u,
+                    Err(_) => break,
+                },
+            };
             let tx = enc_tx_uni.clone();
             let ap = audio_uni.clone();
             let mf = muted_flag.clone();
             let sh = shared_uni.clone();
             let wk = wake_uni.clone();
+            let mut sd = shutdown_uni.clone();
             tokio::spawn(async move {
                 let t0 = Instant::now();
-                if let Ok(item) = recv_uni_stream(uni).await {
-                    match item {
-                        UniStreamItem::VideoStream(mut vstream) => {
-                            // Strictly sequential ordered frame delivery (zero out-of-order glitches!)
-                            while let Ok(frame) = read_video_stream_frame(&mut vstream).await {
-                                if tx.send(frame).is_err() {
-                                    break;
-                                }
+                let item = tokio::select! {
+                    _ = sd.changed() => return,
+                    res = recv_uni_stream(uni) => match res {
+                        Ok(item) => item,
+                        Err(_) => return,
+                    },
+                };
+                match item {
+                    UniStreamItem::VideoStream(mut vstream) => {
+                        // Strictly sequential ordered frame delivery with async backpressure
+                        loop {
+                            let frame = tokio::select! {
+                                _ = sd.changed() => break,
+                                res = read_video_stream_frame(&mut vstream) => match res {
+                                    Ok(f) => f,
+                                    Err(_) => break,
+                                },
+                            };
+                            if !send_video_frame_async(&tx, frame, &mut sd).await {
+                                break;
                             }
                         }
-                        UniStreamItem::Video(frame) => {
-                            let _ = tx.try_send(frame);
-                        }
-                        UniStreamItem::Audio(audio) => {
-                            ap.set_muted(mf.load(Ordering::Relaxed));
-                            ap.push_frame(&audio);
-                        }
-                        UniStreamItem::File { file_name, data } => {
-                            let total = data.len() as u64;
-                            let secs = t0.elapsed().as_secs_f32().max(0.01);
-                            let mbps = (total as f32 / (1024.0 * 1024.0)) / secs;
-                            match save_downloaded_file(&file_name, &data) {
-                                Ok(saved_path) => {
-                                    *sh.file_transfer.lock() = Some(FileTransferProgress {
-                                        file_name: file_name.clone(),
-                                        is_upload: false,
-                                        bytes_done: total,
-                                        total_bytes: total,
-                                        speed_mbps: mbps,
-                                        finished: true,
-                                        updated_at: Instant::now(),
-                                    });
-                                    sh.set_toast(format!(
-                                        "已下载到本机: {} ({:.2} MB · {:.1} MB/s)",
-                                        saved_path.display(),
-                                        total as f64 / (1024.0 * 1024.0),
-                                        mbps
-                                    ));
-                                    wk();
-                                }
-                                Err(e) => {
-                                    sh.set_toast(format!("保存下载文件失败: {e}"));
-                                    wk();
-                                }
+                    }
+                    UniStreamItem::Video(frame) => {
+                        let _ = tx.try_send(frame);
+                    }
+                    UniStreamItem::Audio(audio) => {
+                        ap.set_muted(mf.load(Ordering::Relaxed));
+                        ap.push_frame(&audio);
+                    }
+                    UniStreamItem::File { file_name, data } => {
+                        let total = data.len() as u64;
+                        let secs = t0.elapsed().as_secs_f32().max(0.01);
+                        let mbps = (total as f32 / (1024.0 * 1024.0)) / secs;
+                        match save_downloaded_file(&file_name, &data) {
+                            Ok(saved_path) => {
+                                *sh.file_transfer.lock() = Some(FileTransferProgress {
+                                    file_name: file_name.clone(),
+                                    is_upload: false,
+                                    bytes_done: total,
+                                    total_bytes: total,
+                                    speed_mbps: mbps,
+                                    finished: true,
+                                    updated_at: Instant::now(),
+                                });
+                                sh.set_toast(format!(
+                                    "已下载到本机: {} ({:.2} MB · {:.1} MB/s)",
+                                    saved_path.display(),
+                                    total as f64 / (1024.0 * 1024.0),
+                                    mbps
+                                ));
+                                wk();
+                            }
+                            Err(e) => {
+                                sh.set_toast(format!("保存下载文件失败: {e}"));
+                                wk();
                             }
                         }
                     }
@@ -492,6 +567,7 @@ async fn run_session(
     let conn_dg = conn.clone();
     let enc_tx_dg = enc_tx.clone();
     let ctrl_tx_dg = ctrl_tx.clone();
+    drop(enc_tx);
     let dg_task = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::new();
         while let Ok(dgram) = conn_dg.read_datagram().await {
@@ -538,14 +614,15 @@ async fn run_session(
                     }
                     Ok(ControlMessage::HostStats { capture_us, encode_us, bitrate_kbps, fps, transport }) => {
                         let mut st = shared.stats.lock();
-                        st.capture_ms = capture_us as f32 / 1000.0;
-                        st.encode_ms = encode_us as f32 / 1000.0;
+                        st.capture_ms = (capture_us != 0).then_some(capture_us as f32 / 1000.0);
+                        st.encode_ms = (encode_us != 0).then_some(encode_us as f32 / 1000.0);
                         st.bitrate_kbps = bitrate_kbps;
                         st.host_fps = fps;
                         st.transport = Some(transport);
                         wake_ui();
                     }
                     Ok(ControlMessage::ScreenChanged { width, height, active_codec, .. }) => {
+                        *shared.latest_frame.lock() = None;
                         let mut cs = shared.conn_state.lock();
                         if let ConnectionState::Connected {
                             ref mut screen_width,
@@ -616,11 +693,13 @@ async fn run_session(
                     Ok(_) => {}
                     Err(e) => {
                         session_alive.store(false, Ordering::Relaxed);
+                        let _ = shutdown_tx.send(true);
                         uni_task.abort();
                         dg_task.abort();
                         ping_task.abort();
                         ctrl_send_task.abort();
                         file_upload_task.abort();
+                        drop(decoder_thread);
                         anyhow::bail!("与主机连接已断开: {e}");
                     }
                 }
@@ -629,12 +708,80 @@ async fn run_session(
     }
 
     session_alive.store(false, Ordering::Relaxed);
+    let _ = shutdown_tx.send(true);
     uni_task.abort();
     dg_task.abort();
     ping_task.abort();
     ctrl_send_task.abort();
     file_upload_task.abort();
+    drop(decoder_thread);
     Ok(())
+}
+
+/// Publish a newly decoded frame into `slot`.
+/// When two lossless `Rgba8` delta frames coalesce before render on the same resolution,
+/// accumulate their dirty rectangles so no partial update is lost; fall back to full-frame
+/// upload (`dirty_rects = None`) if dimensions change, either frame is full, or rect count exceeds 64.
+fn publish_ready_frame(slot: &Mutex<Option<ReadyFrame>>, mut next: ReadyFrame) {
+    let mut guard = slot.lock();
+    if let Some(prev) = guard.take() {
+        if let (
+            DecodedFrame::Rgba8 {
+                width: pw,
+                height: ph,
+                dirty_rects: prev_rects,
+                ..
+            },
+            DecodedFrame::Rgba8 {
+                width: nw,
+                height: nh,
+                dirty_rects: ref mut next_rects,
+                ..
+            },
+        ) = (prev.frame, &mut next.frame)
+        {
+            if pw == *nw && ph == *nh {
+                match (prev_rects, next_rects.take()) {
+                    (Some(mut acc), Some(cur)) => {
+                        for r in cur {
+                            if !acc.contains(&r) {
+                                acc.push(r);
+                            }
+                        }
+                        if acc.len() <= 64 {
+                            *next_rects = Some(acc);
+                        } else {
+                            *next_rects = None;
+                        }
+                    }
+                    // Either frame requires a full upload -> keep full-frame upload
+                    _ => {
+                        *next_rects = None;
+                    }
+                }
+            } else {
+                // Resolution changed -> force full-frame upload
+                *next_rects = None;
+            }
+        }
+    }
+    *guard = Some(next);
+}
+
+/// Async backpressure send into the bounded decoder queue; returns `false` on shutdown or closed receiver.
+async fn send_video_frame_async(
+    tx: &mpsc::Sender<EncodedFrame>,
+    frame: EncodedFrame,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        res = tx.send(frame) => res.is_ok(),
+    }
 }
 
 fn save_downloaded_file(file_name: &str, data: &[u8]) -> Result<PathBuf> {
@@ -689,4 +836,288 @@ fn fnv1a_bytes(data: &[u8]) -> u64 {
         i += step;
     }
     h ^ (data.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prism_proto::{ColorSpace, VideoCodec};
+
+    fn dummy_frame(seq: u32, width: u32, height: u32) -> EncodedFrame {
+        EncodedFrame {
+            frame_id: seq,
+            timestamp_us: seq as u64 * 16_666,
+            codec: VideoCodec::HevcHardware,
+            color_space: ColorSpace::Yuv444FullBt709,
+            width,
+            height,
+            is_keyframe: seq == 0,
+            data: vec![0u8; 64],
+        }
+    }
+
+    #[test]
+    fn full_video_queue_does_not_block_control_messages() {
+        // Strictest possible test: single-worker Tokio runtime (blocking send would deadlock control!)
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build single-worker tokio runtime");
+
+        rt.block_on(async {
+            let (enc_tx, mut enc_rx) = mpsc::channel::<EncodedFrame>(2);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            // Fill bounded queue to capacity (2)
+            assert!(send_video_frame_async(&enc_tx, dummy_frame(0, 1920, 1080), &mut shutdown_rx.clone()).await);
+            assert!(send_video_frame_async(&enc_tx, dummy_frame(1, 1920, 1080), &mut shutdown_rx.clone()).await);
+
+            // Spawn a video task that attempts to push frame #2 into the full queue (must yield, not block)
+            let tx_vid = enc_tx.clone();
+            let mut sd_vid = shutdown_rx.clone();
+            let video_task = tokio::spawn(async move {
+                send_video_frame_async(&tx_vid, dummy_frame(2, 1920, 1080), &mut sd_vid).await
+            });
+
+            // Yield once so video_task parks on async backpressure
+            tokio::task::yield_now().await;
+
+            // Control channel must remain completely responsive while video queue is full
+            let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+            let t0 = Instant::now();
+            for i in 0..20u64 {
+                ctrl_tx
+                    .send(ControlMessage::Ping { client_ts_us: i })
+                    .expect("send control ping");
+            }
+            let mut received = 0usize;
+            while received < 20 {
+                let msg = tokio::time::timeout(Duration::from_millis(100), ctrl_rx.recv())
+                    .await
+                    .expect("control recv must not time out under video backpressure");
+                assert!(matches!(msg, Some(ControlMessage::Ping { .. })));
+                received += 1;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_millis(100),
+                "control messages stalled under full video queue: {:?}",
+                t0.elapsed()
+            );
+
+            // Cleanly unblock by consuming one frame, then verifying ordered delivery
+            let f0 = enc_rx.recv().await.expect("frame 0");
+            assert_eq!(f0.frame_id, 0);
+            assert!(video_task.await.expect("video_task join"));
+            let f1 = enc_rx.recv().await.expect("frame 1");
+            let f2 = enc_rx.recv().await.expect("frame 2");
+            assert_eq!((f1.frame_id, f2.frame_id), (1, 2));
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    #[test]
+    fn disconnect_while_queue_full_exits_sender_and_decoder_thread_cleanly() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let (enc_tx, mut enc_rx) = mpsc::channel::<EncodedFrame>(2);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            // Dedicated OS decoder thread pauses briefly before draining, simulating a slow decode
+            let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+            let decoder_handle = std::thread::spawn(move || {
+                let _ = pause_rx.recv_timeout(Duration::from_millis(200));
+                let mut count = 0usize;
+                while let Some(_f) = enc_rx.blocking_recv() {
+                    count += 1;
+                }
+                count
+            });
+
+            // Fill queue to capacity and park a 3rd send on async backpressure
+            assert!(send_video_frame_async(&enc_tx, dummy_frame(0, 2560, 1440), &mut shutdown_rx.clone()).await);
+            assert!(send_video_frame_async(&enc_tx, dummy_frame(1, 2560, 1440), &mut shutdown_rx.clone()).await);
+            let tx_vid = enc_tx.clone();
+            let mut sd_vid = shutdown_rx.clone();
+            drop(enc_tx);
+
+            let video_task = tokio::spawn(async move {
+                send_video_frame_async(&tx_vid, dummy_frame(2, 2560, 1440), &mut sd_vid).await
+            });
+            tokio::task::yield_now().await;
+
+            // Trigger disconnect while queue is full
+            let _ = shutdown_tx.send(true);
+            let sent = tokio::time::timeout(Duration::from_millis(100), video_task)
+                .await
+                .expect("video task must exit promptly on disconnect")
+                .expect("join");
+            assert!(!sent, "blocked send should be cancelled by disconnect");
+
+            // Release decoder thread and confirm it exits cleanly after draining buffered frames
+            let _ = pause_tx.send(());
+            let decoded = decoder_handle.join().expect("decoder thread must exit cleanly");
+            assert_eq!(decoded, 2);
+        });
+    }
+
+    #[test]
+    fn reconnect_and_monitor_switch_preserve_sequential_delivery() {
+        let shared = SharedSessionState::new();
+        *shared.conn_state.lock() = ConnectionState::Connected {
+            host_name: "TestHost".into(),
+            transport: TransportMode::DirectLan,
+            screen_width: 2560,
+            screen_height: 1664,
+            active_codec: VideoCodec::HevcHardware,
+            available_codecs: vec![VideoCodec::HevcHardware],
+            monitors: vec![],
+            audio_available: false,
+        };
+
+        // Simulate disconnect + reconnect state reset
+        shared.disconnect();
+        assert!(matches!(*shared.conn_state.lock(), ConnectionState::Disconnected));
+
+        *shared.conn_state.lock() = ConnectionState::Connected {
+            host_name: "TestHost".into(),
+            transport: TransportMode::DirectLan,
+            screen_width: 2560,
+            screen_height: 1664,
+            active_codec: VideoCodec::HevcHardware,
+            available_codecs: vec![VideoCodec::HevcHardware],
+            monitors: vec![],
+            audio_available: false,
+        };
+
+        // Simulate monitor switch (ScreenChanged) + new VideoStream feeding the same decoder thread
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let (enc_tx, mut enc_rx) = mpsc::channel::<EncodedFrame>(2);
+            let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            let consumer = std::thread::spawn(move || {
+                let mut dims = Vec::new();
+                while let Some(f) = enc_rx.blocking_recv() {
+                    dims.push((f.frame_id, f.width, f.height));
+                }
+                dims
+            });
+
+            // Stream 1: primary monitor 2560x1664
+            let mut sd1 = shutdown_rx.clone();
+            assert!(send_video_frame_async(&enc_tx, dummy_frame(0, 2560, 1664), &mut sd1).await);
+            assert!(send_video_frame_async(&enc_tx, dummy_frame(1, 2560, 1664), &mut sd1).await);
+
+            // ControlMessage::ScreenChanged updates connected monitor dimensions
+            if let ConnectionState::Connected {
+                ref mut screen_width,
+                ref mut screen_height,
+                ..
+            } = *shared.conn_state.lock()
+            {
+                *screen_width = 1920;
+                *screen_height = 1080;
+            }
+
+            // Stream 2: secondary monitor 1920x1080
+            let mut sd2 = shutdown_rx.clone();
+            assert!(send_video_frame_async(&enc_tx, dummy_frame(2, 1920, 1080), &mut sd2).await);
+            drop(enc_tx);
+
+            let dims = consumer.join().expect("consumer join");
+            assert_eq!(dims, vec![(0, 2560, 1664), (1, 2560, 1664), (2, 1920, 1080)]);
+            if let ConnectionState::Connected {
+                screen_width,
+                screen_height,
+                ..
+            } = *shared.conn_state.lock()
+            {
+                assert_eq!((screen_width, screen_height), (1920, 1080));
+            } else {
+                panic!("expected Connected state after monitor switch");
+            }
+        });
+    }
+
+    #[test]
+    fn coalesced_lossless_frames_accumulate_dirty_rects_and_recover_on_resize() {
+        use prism_proto::DirtyRect;
+
+        let slot: Mutex<Option<ReadyFrame>> = Mutex::new(None);
+        let r1 = DirtyRect { x: 0, y: 0, width: 64, height: 64 };
+        let r2 = DirtyRect { x: 128, y: 64, width: 64, height: 64 };
+
+        // Frame 1 delta
+        publish_ready_frame(
+            &slot,
+            ReadyFrame {
+                frame: DecodedFrame::Rgba8 {
+                    width: 256,
+                    height: 256,
+                    rgba: vec![1u8; 256 * 256 * 4],
+                    dirty_rects: Some(vec![r1]),
+                },
+                decoded_at: Instant::now(),
+            },
+        );
+        // Frame 2 delta arrives before renderer consumes Frame 1 -> dirty rects must accumulate!
+        publish_ready_frame(
+            &slot,
+            ReadyFrame {
+                frame: DecodedFrame::Rgba8 {
+                    width: 256,
+                    height: 256,
+                    rgba: vec![2u8; 256 * 256 * 4],
+                    dirty_rects: Some(vec![r2]),
+                },
+                decoded_at: Instant::now(),
+            },
+        );
+        if let Some(ReadyFrame {
+            frame: DecodedFrame::Rgba8 { dirty_rects, .. },
+            ..
+        }) = slot.lock().as_ref()
+        {
+            let rects = dirty_rects.as_ref().expect("accumulated dirty rects");
+            assert_eq!(rects.len(), 2);
+            assert!(rects.contains(&r1));
+            assert!(rects.contains(&r2));
+        } else {
+            panic!("expected Rgba8 frame");
+        }
+
+        // Frame 3 switches resolution (monitor switch) -> must fall back to full-frame upload (None)
+        publish_ready_frame(
+            &slot,
+            ReadyFrame {
+                frame: DecodedFrame::Rgba8 {
+                    width: 320,
+                    height: 240,
+                    rgba: vec![3u8; 320 * 240 * 4],
+                    dirty_rects: Some(vec![r1]),
+                },
+                decoded_at: Instant::now(),
+            },
+        );
+        if let Some(ReadyFrame {
+            frame: DecodedFrame::Rgba8 { dirty_rects, .. },
+            ..
+        }) = slot.lock().as_ref()
+        {
+            assert!(dirty_rects.is_none(), "resolution change must trigger full-frame upload");
+        } else {
+            panic!("expected Rgba8 frame");
+        };
+    }
 }

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use prism_proto::DirtyRect;
 
 /// A captured desktop frame in tightly-packed BGRA8 format (4 bytes per pixel).
 #[allow(dead_code)]
@@ -67,19 +68,38 @@ impl ScreenCapturer {
 
     /// Capture next frame into a caller-reused BGRA buffer (eliminates 885 MB/s per-frame heap zero-fill!).
     /// Returns `Ok(None)` when no desktop update occurred within `timeout_ms`.
+    #[allow(dead_code)]
     pub fn capture_into(
         &mut self,
         timeout_ms: u32,
         out_bgra: &mut Vec<u8>,
     ) -> Result<Option<(u32, u32)>> {
+        Ok(self
+            .capture_into_with_dirty(timeout_ms, out_bgra)?
+            .map(|(w, h, _)| (w, h)))
+    }
+
+    /// Capture next frame along with optional OS-reported dirty rectangles (when supported, e.g. DXGI).
+    /// `dirty_rects = None` indicates callers should fall back to full-frame diffing.
+    pub fn capture_into_with_dirty(
+        &mut self,
+        timeout_ms: u32,
+        out_bgra: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32, Option<Vec<DirtyRect>>)>> {
         match self {
             #[cfg(windows)]
-            Self::Dxgi(c) => c.capture_into(timeout_ms, out_bgra),
+            Self::Dxgi(c) => c.capture_into_with_dirty(timeout_ms, out_bgra),
             #[cfg(windows)]
-            Self::Gdi(c) => Ok(Some(c.capture_into(out_bgra)?)),
+            Self::Gdi(c) => Ok(Some({
+                let (w, h) = c.capture_into(out_bgra)?;
+                (w, h, None)
+            })),
             #[cfg(target_os = "macos")]
-            Self::MacSck(c) => c.capture_into(timeout_ms, out_bgra),
-            Self::TestPattern(c) => Ok(Some(c.next_frame_into(out_bgra))),
+            Self::MacSck(c) => Ok(c.capture_into(timeout_ms, out_bgra)?.map(|(w, h)| (w, h, None))),
+            Self::TestPattern(c) => {
+                let (w, h) = c.next_frame_into(out_bgra);
+                Ok(Some((w, h, None)))
+            }
         }
     }
 
@@ -165,8 +185,10 @@ impl TestPatternCapturer {
 #[cfg(windows)]
 mod dxgi_impl {
     use anyhow::{anyhow, Context, Result};
+    use prism_proto::DirtyRect;
     use tracing::{info, warn};
     use windows::core::Interface;
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -177,6 +199,7 @@ mod dxgi_impl {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_OUTDUPL_MOVE_RECT,
     };
 
     pub struct DxgiCapturer {
@@ -305,11 +328,11 @@ mod dxgi_impl {
             Ok(tex)
         }
 
-        pub fn capture_into(
+        pub fn capture_into_with_dirty(
             &mut self,
             timeout_ms: u32,
             bgra: &mut Vec<u8>,
-        ) -> Result<Option<(u32, u32)>> {
+        ) -> Result<Option<(u32, u32, Option<Vec<DirtyRect>>)>> {
             unsafe {
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
@@ -343,7 +366,78 @@ mod dxgi_impl {
                     }
                 };
 
-                let result = (|| -> Result<(u32, u32)> {
+                // Query OS-reported dirty rects & move rects while the frame is acquired
+                let dirty_rects = if frame_info.TotalMetadataBufferSize > 0 {
+                    let mut rects = Vec::<DirtyRect>::new();
+                    let max_bytes = frame_info.TotalMetadataBufferSize as usize;
+
+                    let move_cap = max_bytes / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                    if move_cap > 0 {
+                        let mut move_buf = vec![DXGI_OUTDUPL_MOVE_RECT::default(); move_cap];
+                        let mut move_bytes = 0u32;
+                        if self
+                            .duplication
+                            .GetFrameMoveRects(
+                                (move_buf.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                                    as u32,
+                                move_buf.as_mut_ptr(),
+                                &mut move_bytes,
+                            )
+                            .is_ok()
+                        {
+                            let count =
+                                move_bytes as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                            for m in &move_buf[..count] {
+                                let r = m.DestinationRect;
+                                if r.right > r.left && r.bottom > r.top {
+                                    rects.push(DirtyRect {
+                                        x: r.left.max(0) as u32,
+                                        y: r.top.max(0) as u32,
+                                        width: (r.right - r.left).max(0) as u32,
+                                        height: (r.bottom - r.top).max(0) as u32,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    let dirty_cap = max_bytes / std::mem::size_of::<RECT>();
+                    if dirty_cap > 0 {
+                        let mut dirty_buf = vec![RECT::default(); dirty_cap];
+                        let mut dirty_bytes = 0u32;
+                        if self
+                            .duplication
+                            .GetFrameDirtyRects(
+                                (dirty_buf.len() * std::mem::size_of::<RECT>()) as u32,
+                                dirty_buf.as_mut_ptr(),
+                                &mut dirty_bytes,
+                            )
+                            .is_ok()
+                        {
+                            let count = dirty_bytes as usize / std::mem::size_of::<RECT>();
+                            for r in &dirty_buf[..count] {
+                                if r.right > r.left && r.bottom > r.top {
+                                    rects.push(DirtyRect {
+                                        x: r.left.max(0) as u32,
+                                        y: r.top.max(0) as u32,
+                                        width: (r.right - r.left).max(0) as u32,
+                                        height: (r.bottom - r.top).max(0) as u32,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if rects.is_empty() {
+                        None
+                    } else {
+                        Some(rects)
+                    }
+                } else {
+                    None
+                };
+
+                let result = (|| -> Result<(u32, u32, Option<Vec<DirtyRect>>)> {
                     let desktop_tex: ID3D11Texture2D = res.cast()?;
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     desktop_tex.GetDesc(&mut desc);
@@ -379,7 +473,7 @@ mod dxgi_impl {
                     }
 
                     self.context.Unmap(&staging, 0);
-                    Ok((desc.Width, desc.Height))
+                    Ok((desc.Width, desc.Height, dirty_rects))
                 })();
 
                 let _ = self.duplication.ReleaseFrame();

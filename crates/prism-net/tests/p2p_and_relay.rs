@@ -254,7 +254,8 @@ async fn run_client_check(target: ConnectTarget, expect_relay: bool) {
     let frame = recv_video_uni_frame(uni).await.expect("recv frame");
     assert_eq!(frame.codec, VideoCodec::LosslessRgbTile);
     let mut dec = LosslessTileDecoder::new();
-    let (w, h) = dec.decode(&frame.data).expect("decode lossless tile");
+    let update = dec.decode(&frame.data).expect("decode lossless tile");
+    let (w, h) = (update.width, update.height);
     assert_eq!((w, h), (64, 64));
     assert_eq!(&dec.rgba[0..4], &[250, 200, 10, 255]);
 

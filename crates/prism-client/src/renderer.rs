@@ -10,6 +10,9 @@ struct Uniforms {
     output_is_srgb: u32,
     _pad0: u32,
     _pad1: u32,
+    // Normalized source UV sub-rectangle: (src_x, src_y, src_w, src_h).
+    // (0, 0, 1, 1) for Fit mode; cropped exact physical-pixel sub-rect for 1:1 mode.
+    uv_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -39,7 +42,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     );
     var out: VsOut;
     out.pos = vec4<f32>(positions[idx], 0.0, 1.0);
-    out.uv = uvs[idx];
+    out.uv = u.uv_rect.xy + uvs[idx] * u.uv_rect.zw;
     return out;
 }
 
@@ -91,18 +94,92 @@ struct VideoUniforms {
     output_is_srgb: u32,
     _pad0: u32,
     _pad1: u32,
+    uv_rect: [f32; 4],
 }
 
-/// Physical pixel rectangle where the remote desktop video is rendered inside the client window.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewScaleMode {
+    /// Aspect-ratio-preserving fit inside the client window.
+    #[default]
+    Fit,
+    /// Strict 1:1 physical pixel mapping (zero fractional scaling blur for small text & 1px lines).
+    Pixel1To1,
+}
+
+/// Physical pixel rectangle where the remote desktop video is rendered inside the client window,
+/// together with the normalized source UV sub-rectangle being displayed.
+#[derive(Debug, Clone, Copy)]
 pub struct VideoViewport {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    pub src_x: f32,
+    pub src_y: f32,
+    pub src_w: f32,
+    pub src_h: f32,
+}
+
+impl Default for VideoViewport {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            src_x: 0.0,
+            src_y: 0.0,
+            src_w: 1.0,
+            src_h: 1.0,
+        }
+    }
 }
 
 impl VideoViewport {
+    /// Compute viewport for either `Fit` or `Pixel1To1` mode.
+    /// `pan_x` / `pan_y` are in remote source pixels (centered when `None` or clamped to valid range).
+    pub fn compute_with_mode(
+        win_w: u32,
+        win_h: u32,
+        video_w: u32,
+        video_h: u32,
+        mode: ViewScaleMode,
+        pan_x: f32,
+        pan_y: f32,
+    ) -> Self {
+        if win_w == 0 || win_h == 0 || video_w == 0 || video_h == 0 {
+            return Self::default();
+        }
+        match mode {
+            ViewScaleMode::Fit => Self::compute(win_w, win_h, video_w, video_h),
+            ViewScaleMode::Pixel1To1 => {
+                let ww = win_w as f32;
+                let wh = win_h as f32;
+                let vw = video_w as f32;
+                let vh = video_h as f32;
+                // Render at exact 1:1 physical pixels: crop if window < video, center if window >= video
+                let rw = vw.min(ww).floor().max(1.0);
+                let rh = vh.min(wh).floor().max(1.0);
+                let rx = ((ww - rw) * 0.5).floor().max(0.0);
+                let ry = ((wh - rh) * 0.5).floor().max(0.0);
+                let max_pan_x = (vw - rw).max(0.0);
+                let max_pan_y = (vh - rh).max(0.0);
+                let px = pan_x.clamp(0.0, max_pan_x).floor();
+                let py = pan_y.clamp(0.0, max_pan_y).floor();
+                Self {
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                    src_x: px / vw,
+                    src_y: py / vh,
+                    src_w: rw / vw,
+                    src_h: rh / vh,
+                }
+            }
+        }
+    }
+
     /// Compute aspect-ratio-preserving letterbox viewport inside `(win_w, win_h)`.
     pub fn compute(win_w: u32, win_h: u32, video_w: u32, video_h: u32) -> Self {
         if win_w == 0 || win_h == 0 || video_w == 0 || video_h == 0 {
@@ -122,6 +199,10 @@ impl VideoViewport {
             y: ry,
             width: rw,
             height: rh,
+            src_x: 0.0,
+            src_y: 0.0,
+            src_w: 1.0,
+            src_h: 1.0,
         }
     }
 
@@ -133,8 +214,10 @@ impl VideoViewport {
         if px < self.x || px > self.x + self.width || py < self.y || py > self.y + self.height {
             return None;
         }
-        let nx = ((px - self.x) / self.width).clamp(0.0, 1.0);
-        let ny = ((py - self.y) / self.height).clamp(0.0, 1.0);
+        let lx = ((px - self.x) / self.width).clamp(0.0, 1.0);
+        let ly = ((py - self.y) / self.height).clamp(0.0, 1.0);
+        let nx = (self.src_x + lx * self.src_w).clamp(0.0, 1.0);
+        let ny = (self.src_y + ly * self.src_h).clamp(0.0, 1.0);
         Some((nx, ny))
     }
 }
@@ -158,6 +241,10 @@ pub struct VideoRenderer {
     pub video_height: u32,
     pub has_frame: bool,
     pub nearest_sampling: bool,
+    pub scale_mode: ViewScaleMode,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    current_mode: u32,
 }
 
 impl VideoRenderer {
@@ -182,7 +269,7 @@ impl VideoRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -244,6 +331,7 @@ impl VideoRenderer {
             output_is_srgb: u32::from(output_is_srgb),
             _pad0: 0,
             _pad1: 0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("prism_video_uniforms"),
@@ -281,6 +369,10 @@ impl VideoRenderer {
             video_height: 0,
             has_frame: false,
             nearest_sampling: true,
+            scale_mode: ViewScaleMode::Fit,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            current_mode: 1,
         }
     }
 
@@ -369,9 +461,9 @@ impl VideoRenderer {
         )
     }
 
-    fn ensure_size(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+    fn ensure_size(&mut self, device: &wgpu::Device, w: u32, h: u32) -> bool {
         if self.video_width == w && self.video_height == h {
-            return;
+            return false;
         }
         let (ty, tu, tv, trgba) = Self::create_textures(device, w, h);
         let (bgl, bgn) = Self::create_bind_groups(
@@ -393,6 +485,7 @@ impl VideoRenderer {
         self.bind_group_nearest = bgn;
         self.video_width = w;
         self.video_height = h;
+        true
     }
 
     pub fn upload_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &DecodedFrame) {
@@ -408,47 +501,69 @@ impl VideoRenderer {
                 upload_r8(queue, &self.tex_y, *width, *height, y);
                 upload_r8(queue, &self.tex_u, *width, *height, u);
                 upload_r8(queue, &self.tex_v, *width, *height, v);
-                let uni = VideoUniforms {
-                    mode: 0,
-                    output_is_srgb: u32::from(self.output_is_srgb),
-                    _pad0: 0,
-                    _pad1: 0,
-                };
-                queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
+                self.current_mode = 0;
                 self.has_frame = true;
             }
             DecodedFrame::Rgba8 {
                 width,
                 height,
                 rgba,
+                dirty_rects,
             } => {
-                self.ensure_size(device, *width, *height);
-                queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &self.tex_rgba,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    rgba,
-                    wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some(*width * 4),
-                        rows_per_image: Some(*height),
-                    },
-                    wgpu::Extent3d {
-                        width: *width,
-                        height: *height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                let uni = VideoUniforms {
-                    mode: 1,
-                    output_is_srgb: u32::from(self.output_is_srgb),
-                    _pad0: 0,
-                    _pad1: 0,
-                };
-                queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
+                let resized = self.ensure_size(device, *width, *height);
+                if resized || dirty_rects.is_none() {
+                    queue.write_texture(
+                        wgpu::ImageCopyTexture {
+                            texture: &self.tex_rgba,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        rgba,
+                        wgpu::ImageDataLayout {
+                            offset: 0,
+                            bytes_per_row: Some(*width * 4),
+                            rows_per_image: Some(*height),
+                        },
+                        wgpu::Extent3d {
+                            width: *width,
+                            height: *height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                } else if let Some(rects) = dirty_rects {
+                    let stride = (*width as u64) * 4;
+                    for r in rects {
+                        let x = r.x.min(*width);
+                        let y = r.y.min(*height);
+                        let rw = r.width.min(width.saturating_sub(x));
+                        let rh = r.height.min(height.saturating_sub(y));
+                        if rw == 0 || rh == 0 {
+                            continue;
+                        }
+                        let byte_off = (y as u64) * stride + (x as u64) * 4;
+                        queue.write_texture(
+                            wgpu::ImageCopyTexture {
+                                texture: &self.tex_rgba,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x, y, z: 0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            rgba,
+                            wgpu::ImageDataLayout {
+                                offset: byte_off,
+                                bytes_per_row: Some(*width * 4),
+                                rows_per_image: Some(*height),
+                            },
+                            wgpu::Extent3d {
+                                width: rw,
+                                height: rh,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+                self.current_mode = 1;
                 self.has_frame = true;
             }
             DecodedFrame::Bgra8 {
@@ -476,13 +591,7 @@ impl VideoRenderer {
                         depth_or_array_layers: 1,
                     },
                 );
-                let uni = VideoUniforms {
-                    mode: 2,
-                    output_is_srgb: u32::from(self.output_is_srgb),
-                    _pad0: 0,
-                    _pad1: 0,
-                };
-                queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
+                self.current_mode = 2;
                 self.has_frame = true;
             }
         }
@@ -490,12 +599,30 @@ impl VideoRenderer {
 
     pub fn render(
         &self,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         win_w: u32,
         win_h: u32,
     ) -> VideoViewport {
-        let vp = VideoViewport::compute(win_w, win_h, self.video_width, self.video_height);
+        let vp = VideoViewport::compute_with_mode(
+            win_w,
+            win_h,
+            self.video_width,
+            self.video_height,
+            self.scale_mode,
+            self.pan_x,
+            self.pan_y,
+        );
+
+        let uni = VideoUniforms {
+            mode: self.current_mode,
+            output_is_srgb: u32::from(self.output_is_srgb),
+            _pad0: 0,
+            _pad1: 0,
+            uv_rect: [vp.src_x, vp.src_y, vp.src_w, vp.src_h],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("prism_video_pass"),
@@ -520,7 +647,8 @@ impl VideoRenderer {
         if self.has_frame && vp.width > 0.0 && vp.height > 0.0 {
             pass.set_viewport(vp.x, vp.y, vp.width, vp.height, 0.0, 1.0);
             pass.set_pipeline(&self.pipeline);
-            let bg = if self.nearest_sampling {
+            let use_nearest = self.nearest_sampling || self.scale_mode == ViewScaleMode::Pixel1To1;
+            let bg = if use_nearest {
                 &self.bind_group_nearest
             } else {
                 &self.bind_group_linear
@@ -566,4 +694,57 @@ fn upload_r8(queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32, data: &[u
             depth_or_array_layers: 1,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_1to1_crops_with_exact_physical_pixels_and_maps_pointer() {
+        // 2560x1664 remote desktop inside a 1280x800 physical client window, panned to (640, 400)
+        let vp = VideoViewport::compute_with_mode(
+            1280,
+            800,
+            2560,
+            1664,
+            ViewScaleMode::Pixel1To1,
+            640.0,
+            400.0,
+        );
+        assert_eq!((vp.x, vp.y, vp.width, vp.height), (0.0, 0.0, 1280.0, 800.0));
+        assert!((vp.src_x - 640.0 / 2560.0).abs() < 1e-6);
+        assert!((vp.src_y - 400.0 / 1664.0).abs() < 1e-6);
+        assert!((vp.src_w - 1280.0 / 2560.0).abs() < 1e-6);
+        assert!((vp.src_h - 800.0 / 1664.0).abs() < 1e-6);
+
+        // Top-left window pixel (0, 0) maps to remote pixel (640, 400)
+        let (nx0, ny0) = vp.map_pointer(0.0, 0.0).expect("pointer in viewport");
+        assert!((nx0 * 2560.0 - 640.0).abs() < 1e-3);
+        assert!((ny0 * 1664.0 - 400.0).abs() < 1e-3);
+
+        // Window pixel (100, 50) maps to remote pixel (740, 450) — exact 1:1 physical pixel step!
+        let (nx1, ny1) = vp.map_pointer(100.0, 50.0).expect("pointer in viewport");
+        assert!((nx1 * 2560.0 - 740.0).abs() < 1e-3);
+        assert!((ny1 * 1664.0 - 450.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pixel_1to1_centers_when_window_larger_than_video() {
+        let vp = VideoViewport::compute_with_mode(
+            2560,
+            1440,
+            1920,
+            1080,
+            ViewScaleMode::Pixel1To1,
+            100.0,
+            100.0,
+        );
+        assert_eq!((vp.x, vp.y, vp.width, vp.height), (320.0, 180.0, 1920.0, 1080.0));
+        assert_eq!((vp.src_x, vp.src_y, vp.src_w, vp.src_h), (0.0, 0.0, 1.0, 1.0));
+        assert!(vp.map_pointer(100.0, 100.0).is_none());
+        let (nx, ny) = vp.map_pointer(320.0 + 960.0, 180.0 + 540.0).unwrap();
+        assert!((nx - 0.5).abs() < 1e-5);
+        assert!((ny - 0.5).abs() < 1e-5);
+    }
 }

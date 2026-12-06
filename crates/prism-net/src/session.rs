@@ -4,7 +4,7 @@ use anyhow::{anyhow, Context};
 use bytes::Bytes;
 use prism_proto::{
     chunk_frame, encode_control_frame, encode_punch, encode_signal, AudioFrame, ColorSpace,
-    ControlMessage, EncodedFrame, SignalMessage, TransportMode, VideoCodec,
+    ControlMessage, EncodedFrame, SignalMessage, TransportMode, VideoCodec, MAX_VIDEO_FRAME_SIZE,
 };
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream};
 use std::net::SocketAddr;
@@ -15,8 +15,6 @@ use tracing::{debug, info, warn};
 
 /// Maximum reliable control frame size (16 MB, supports full-res Zstd clipboard screenshots).
 const MAX_CONTROL_FRAME: usize = 16 * 1024 * 1024;
-/// Maximum video uni-stream frame size (32 MB, plenty for 8K lossless keyframes).
-const MAX_VIDEO_FRAME: usize = 32 * 1024 * 1024;
 /// Maximum audio uni-stream frame size (512 KB).
 const MAX_AUDIO_FRAME: usize = 512 * 1024;
 /// Maximum file upload over uni-stream (256 MB).
@@ -153,7 +151,7 @@ pub async fn read_video_stream_frame(uni: &mut RecvStream) -> anyhow::Result<Enc
     let height = u32::from_be_bytes(header[19..23].try_into()?);
     let payload_len = u32::from_be_bytes(header[23..27].try_into()?) as usize;
 
-    if payload_len > MAX_VIDEO_FRAME {
+    if payload_len > MAX_VIDEO_FRAME_SIZE {
         anyhow::bail!("video frame too large: {payload_len}");
     }
 
@@ -235,7 +233,7 @@ pub async fn recv_uni_stream(mut uni: RecvStream) -> anyhow::Result<UniStreamIte
             let height = u32::from_be_bytes(header[19..23].try_into()?);
             let payload_len = u32::from_be_bytes(header[23..27].try_into()?) as usize;
 
-            if payload_len > MAX_VIDEO_FRAME {
+            if payload_len > MAX_VIDEO_FRAME_SIZE {
                 anyhow::bail!("video frame too large: {payload_len}");
             }
 

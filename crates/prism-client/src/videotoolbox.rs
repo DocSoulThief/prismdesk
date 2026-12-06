@@ -182,15 +182,40 @@ extern "C" fn vt_output_callback(
         let base = CVPixelBufferGetBaseAddress(image_buffer);
 
         if !base.is_null() && width > 0 && height > 0 {
+            let copy_t0 = std::time::Instant::now();
             let row_bytes = width * 4;
-            let mut bgra = vec![0u8; row_bytes * height];
+            let total_bytes = row_bytes * height;
+            let mut bgra = Vec::with_capacity(total_bytes);
             if stride == row_bytes {
-                let src = std::slice::from_raw_parts(base, row_bytes * height);
-                bgra.copy_from_slice(src);
+                let src = std::slice::from_raw_parts(base, total_bytes);
+                bgra.extend_from_slice(src);
             } else {
                 for y in 0..height {
                     let src_row = std::slice::from_raw_parts(base.add(y * stride), row_bytes);
-                    bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+                    bgra.extend_from_slice(src_row);
+                }
+            }
+            let copy_us = copy_t0.elapsed().as_micros() as u64;
+            static PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *PROFILE_ENABLED.get_or_init(|| std::env::var_os("PRISMDESK_PROFILE_COPY").is_some())
+            {
+                static SAMPLES: std::sync::OnceLock<parking_lot::Mutex<Vec<u64>>> =
+                    std::sync::OnceLock::new();
+                let mut s = SAMPLES.get_or_init(|| parking_lot::Mutex::new(Vec::new())).lock();
+                s.push(copy_us);
+                if s.len() >= 60 {
+                    s.sort_unstable();
+                    let p50 = s[s.len() / 2] as f64 / 1000.0;
+                    let p95 = s[(s.len() * 95) / 100] as f64 / 1000.0;
+                    tracing::info!(
+                        width,
+                        height,
+                        bytes = row_bytes * height,
+                        vt_copy_p50_ms = p50,
+                        vt_copy_p95_ms = p95,
+                        "Mac VideoToolbox CVPixelBuffer -> Vec<u8> copy overhead"
+                    );
+                    s.clear();
                 }
             }
             let slot = &mut *(source_frame_ref_con as *mut Option<DecodedFrame>);

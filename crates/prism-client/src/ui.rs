@@ -18,6 +18,7 @@ pub struct UiActions {
     pub keyframe: bool,
     pub toggle_rel: Option<bool>,
     pub toggle_fs: bool,
+    pub toggle_pixel_1to1: Option<bool>,
     pub start_host: bool,
     pub stop_host: bool,
     pub open_firewall: bool,
@@ -61,6 +62,10 @@ pub struct UiViewState<'a> {
     pub toast: Option<&'a str>,
     pub is_muted: &'a mut bool,
     pub reconnecting_attempt: Option<u8>,
+    pub hovered_file_name: Option<&'a str>,
+    pub hud_auto_collapsed: bool,
+    pub hud_hovered_now: &'a mut bool,
+    pub viewport_1to1_norm: Option<(f32, f32, f32, f32)>,
 }
 
 pub fn render_ui(ctx: &egui::Context, st: &mut UiViewState<'_>) -> UiActions {
@@ -90,6 +95,16 @@ pub fn render_ui(ctx: &egui::Context, st: &mut UiViewState<'_>) -> UiActions {
                 monitors,
                 *audio_available,
             );
+            if let Some((sx, sy, sw, sh)) = st.viewport_1to1_norm {
+                render_1to1_minimap(ctx, sx, sy, sw, sh);
+            }
+            if let Some(fname) = st.hovered_file_name {
+                render_file_drop_overlay(ctx, fname);
+            }
+        }
+        ConnectionState::Connecting(status_msg) => {
+            render_main_shell(ctx, st, &mut act);
+            render_connecting_overlay(ctx, status_msg, &mut act);
         }
         _ => {
             render_main_shell(ctx, st, &mut act);
@@ -142,8 +157,8 @@ fn render_floating_hud(
     monitors: &[prism_proto::MonitorInfo],
     audio_available: bool,
 ) {
-    if st.form.show_hud {
-        egui::Area::new(egui::Id::new("prism_floating_hud"))
+    if st.form.show_hud && !st.hud_auto_collapsed {
+        let hud_area = egui::Area::new(egui::Id::new("prism_floating_hud"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
             .show(ctx, |ui| {
                 egui::Frame::none()
@@ -189,13 +204,14 @@ fn render_floating_hud(
                                 theme::TEXT_PRIMARY,
                                 Color32::from_rgb(18, 26, 40),
                             );
+                            let bitrate = st.stats.bitrate_kbps as f32 / 1000.0;
+                            let video_status = match st.stats.encode_ms {
+                                Some(ms) => format!("{bitrate:.1}M · 编{ms:.1}ms"),
+                                None => format!("{bitrate:.1}M"),
+                            };
                             theme::pill_badge(
                                 ui,
-                                &format!(
-                                    "{:.1}M · 编{:.1}ms",
-                                    st.stats.bitrate_kbps as f32 / 1000.0,
-                                    st.stats.encode_ms
-                                ),
+                                &video_status,
                                 theme::TEXT_SECONDARY,
                                 Color32::from_rgb(18, 26, 40),
                             );
@@ -223,13 +239,40 @@ fn render_floating_hud(
 
                             // Quality / Codec / Bitrate popup menu
                             ui.menu_button("画质", |ui| {
+                                let actual_w = if st.stats.frame_width > 0 { st.stats.frame_width } else { screen_width };
+                                let actual_h = if st.stats.frame_height > 0 { st.stats.frame_height } else { screen_height };
                                 ui.label(
                                     RichText::new(format!(
-                                        "{screen_width}×{screen_height} · {transport_str}"
+                                        "{actual_w}×{actual_h} · {transport_str}"
                                     ))
                                     .size(11.5)
                                     .color(theme::TEXT_SECONDARY),
                                 );
+                                if !st.stats.pixel_format.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "格式: {} · 色彩范围: {}",
+                                            st.stats.pixel_format, st.stats.color_range
+                                        ))
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
+                                }
+                                if ui
+                                    .checkbox(&mut st.form.pixel_1to1, "物理像素 1:1 查看 (F8)")
+                                    .changed()
+                                {
+                                    act.toggle_pixel_1to1 = Some(st.form.pixel_1to1);
+                                }
+                                if let Some(ms) = st.stats.first_decode_ms {
+                                    ui.label(format!("首帧解码 {ms:.1} ms"));
+                                }
+                                if let Some(ms) = st.stats.decode_to_present_ms {
+                                    ui.label(format!("解码完成至提交显示 {ms:.1} ms"));
+                                }
+                                if let Some(ms) = st.stats.capture_ms {
+                                    ui.label(format!("主机采集 {ms:.1} ms"));
+                                }
                                 ui.separator();
                                 for &c in available_codecs {
                                     if ui
@@ -372,6 +415,16 @@ fn render_floating_hud(
                                 }
                             }
 
+                            let is_1to1 = st.form.pixel_1to1;
+                            if ui
+                                .button(if is_1to1 { "1:1 · 开" } else { "1:1" })
+                                .on_hover_text("切换物理像素 1:1 查看模式 (F8)，小字/表格零缩放模糊")
+                                .clicked()
+                            {
+                                st.form.pixel_1to1 = !st.form.pixel_1to1;
+                                act.toggle_pixel_1to1 = Some(st.form.pixel_1to1);
+                            }
+
                             let is_fs = st.form.fullscreen;
                             if theme::icon_pill_button(
                                 ui,
@@ -401,36 +454,195 @@ fn render_floating_hud(
                         });
                     });
             });
+        if hud_area.response.hovered() || hud_area.response.contains_pointer() {
+            *st.hud_hovered_now = true;
+        }
     } else {
-        // Ultra-minimal Dynamic Island collapsed handle at top center
-        egui::Area::new(egui::Id::new("prism_hud_pill_collapsed"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 5.0))
+        // Ultra-minimal Dynamic Island collapsed handle at top center (auto-expands on hover!)
+        let pill = egui::Area::new(egui::Id::new("prism_hud_collapsed"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 4.0))
             .show(ctx, |ui| {
-                let pill_text =
-                    format!("{:.0}ms · {:.0} fps  展开", st.stats.rtt_ms, st.stats.decode_fps);
-                let resp = ui.add(
-                    egui::Button::new(
-                        RichText::new(pill_text)
-                            .size(11.5)
-                            .color(Color32::from_rgba_unmultiplied(226, 236, 250, 230)),
-                    )
-                    .fill(Color32::from_rgba_unmultiplied(12, 17, 27, 195))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(88, 118, 168, 130),
-                    ))
-                    .rounding(egui::Rounding::same(14.0)),
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(88.0, 14.0), egui::Sense::click());
+                let fill = if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(59, 130, 246, 210)
+                } else {
+                    Color32::from_rgba_unmultiplied(15, 22, 36, 195)
+                };
+                ui.painter().rect_filled(rect, 7.0, fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    7.0,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 130, 188, 120)),
                 );
-                if resp.on_hover_text("展开悬浮控制条 (F9)").clicked() {
+                let dot_c = Pos2::new(rect.left() + 14.0, rect.center().y);
+                ui.painter().circle_filled(dot_c, 3.0, theme::ACCENT_EMERALD);
+                ui.painter().text(
+                    Pos2::new(rect.center().x + 5.0, rect.center().y),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}ms", st.stats.rtt_ms),
+                    egui::FontId::proportional(10.0),
+                    theme::TEXT_PRIMARY,
+                );
+                if resp.hovered() || resp.clicked() {
+                    *st.hud_hovered_now = true;
                     st.form.show_hud = true;
                 }
             });
+        if pill.response.hovered() {
+            *st.hud_hovered_now = true;
+            st.form.show_hud = true;
+        }
     }
 
     // Bidirectional File Manager & Transfer Progress Floating Drawer
     if *st.show_file_mgr {
         render_file_manager_window(ctx, st, act);
     }
+}
+
+fn render_1to1_minimap(ctx: &egui::Context, sx: f32, sy: f32, sw: f32, sh: f32) {
+    egui::Area::new(egui::Id::new("prism_1to1_minimap"))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(10, 14, 23, 210))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(59, 130, 246, 120),
+                ))
+                .rounding(egui::Rounding::same(10.0))
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    let map_size = Vec2::new(112.0, 66.0);
+                    let (rect, _) = ui.allocate_exact_size(map_size, egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        4.0,
+                        Color32::from_rgba_unmultiplied(22, 29, 44, 230),
+                    );
+                    let vp_rect = Rect::from_min_size(
+                        Pos2::new(
+                            rect.left() + sx * rect.width(),
+                            rect.top() + sy * rect.height(),
+                        ),
+                        Vec2::new((sw * rect.width()).max(6.0), (sh * rect.height()).max(6.0)),
+                    );
+                    ui.painter().rect_filled(
+                        vp_rect,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(59, 130, 246, 95),
+                    );
+                    ui.painter().rect_stroke(
+                        vp_rect,
+                        3.0,
+                        Stroke::new(1.5_f32, theme::ACCENT_CYAN),
+                    );
+                    ui.label(
+                        RichText::new("1:1 原像素 · 移至边缘平移")
+                            .size(9.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+        });
+}
+
+fn render_file_drop_overlay(ctx: &egui::Context, file_name: &str) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("prism_file_drop_overlay"))
+        .fixed_pos(screen.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.painter().rect_filled(
+                screen,
+                0.0,
+                Color32::from_rgba_unmultiplied(8, 12, 22, 165),
+            );
+            let card_rect = Rect::from_center_size(screen.center(), Vec2::new(360.0, 128.0));
+            ui.painter().rect_filled(
+                card_rect,
+                16.0,
+                Color32::from_rgba_unmultiplied(15, 23, 40, 245),
+            );
+            ui.painter().rect_stroke(
+                card_rect,
+                16.0,
+                Stroke::new(2.0_f32, theme::ACCENT_CYAN),
+            );
+            ui.painter().text(
+                Pos2::new(card_rect.center().x, card_rect.center().y - 16.0),
+                Align2::CENTER_CENTER,
+                "松开鼠标即可发送到远端桌面",
+                egui::FontId::proportional(16.0),
+                theme::TEXT_PRIMARY,
+            );
+            ui.painter().text(
+                Pos2::new(card_rect.center().x, card_rect.center().y + 16.0),
+                Align2::CENTER_CENTER,
+                file_name,
+                egui::FontId::proportional(12.5),
+                theme::ACCENT_CYAN,
+            );
+        });
+}
+
+fn render_connecting_overlay(ctx: &egui::Context, status_msg: &str, act: &mut UiActions) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("prism_connecting_overlay"))
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.painter().rect_filled(
+                screen,
+                0.0,
+                Color32::from_rgba_unmultiplied(6, 9, 16, 175),
+            );
+            let _ = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+        });
+    egui::Area::new(egui::Id::new("prism_connecting_card"))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(15, 20, 32, 248))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(59, 130, 246, 120),
+                ))
+                .rounding(egui::Rounding::same(16.0))
+                .inner_margin(Margin::symmetric(28.0, 22.0))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spinner();
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("正在建立加密远控会话")
+                                .size(15.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(status_msg)
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(12.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("取消连接")
+                                        .size(12.5)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .min_size(Vec2::new(110.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            act.disconnect = true;
+                        }
+                    });
+                });
+        });
 }
 
 fn render_file_manager_window(
@@ -1176,11 +1388,26 @@ fn render_poster_device_card(
                 icons::paint_device_poster_art(ui.painter(), poster_rect, online);
             }
 
-            // Clicking the poster directly also connects!
+            // Clicking the poster directly also connects; right-click opens quick actions!
             let is_connecting = matches!(st.conn_state, ConnectionState::Connecting(_));
             if poster_resp.clicked() && !is_connecting {
                 act.connect_card = Some(idx);
             }
+            poster_resp.context_menu(|ui| {
+                if ui.button("立即连接").clicked() && !is_connecting {
+                    act.connect_card = Some(idx);
+                    ui.close_menu();
+                }
+                if ui.button("编辑设备配置").clicked() {
+                    act.edit_card = Some(idx);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button(RichText::new("删除此卡片").color(theme::ACCENT_RED)).clicked() {
+                    act.delete_card = Some(idx);
+                    ui.close_menu();
+                }
+            });
 
             // Subtle bottom divider separating poster and body
             ui.painter().line_segment(
@@ -1188,21 +1415,33 @@ fn render_poster_device_card(
                 Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
             );
 
-            // Overlay: Top-Left Frosted Status Pill
+            // Overlay: Top-Left Frosted Status Pill (color-coded: LAN green / Tailscale blue / IPv6 cyan)
             let status_pos = Pos2::new(poster_rect.left() + 12.0, poster_rect.top() + 12.0);
-            let status_text = if let Some(p) = probe {
+            let (status_text, status_col) = if let Some(p) = probe {
                 if p.online {
-                    format!("在线 · {:.0}ms · {}", p.rtt_ms.unwrap_or(0.0), p.via_label)
+                    let is_ts = p
+                        .best_addr
+                        .as_deref()
+                        .map(|a| a.starts_with("100."))
+                        .unwrap_or(false)
+                        || p.via_label.contains("Tailscale");
+                    let is_lan = p.via_label.contains("局域网") || p.via_label.contains("LAN");
+                    let col = if is_lan {
+                        theme::ACCENT_EMERALD
+                    } else if is_ts {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::ACCENT_CYAN
+                    };
+                    (
+                        format!("在线 · {:.0}ms · {}", p.rtt_ms.unwrap_or(0.0), p.via_label),
+                        col,
+                    )
                 } else {
-                    "离线".to_string()
+                    ("离线".to_string(), theme::TEXT_SECONDARY)
                 }
             } else {
-                "探测中".to_string()
-            };
-            let status_col = if online {
-                theme::ACCENT_EMERALD
-            } else {
-                theme::TEXT_SECONDARY
+                ("探测中".to_string(), theme::TEXT_SECONDARY)
             };
             let galley = ui.painter().layout_no_wrap(
                 status_text,

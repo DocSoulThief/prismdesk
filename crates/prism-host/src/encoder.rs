@@ -1,11 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
-use prism_proto::{ColorSpace, EncodedFrame, LosslessTileEncoder, StreamConfig, VideoCodec};
+use prism_proto::{
+    ColorSpace, DirtyRect, EncodedFrame, LosslessTileEncoder, StreamConfig, VideoCodec,
+    MAX_VIDEO_FRAME_SIZE,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info};
@@ -155,7 +156,12 @@ fn probe_ffmpeg_444(ffmpeg: &PathBuf, encoder_name: &str) -> bool {
     if encoder_name == "libx264" {
         cmd.args(["-profile:v", "high444"]);
     }
-    cmd.args(["-f", "null", "-"]);
+    let format = if matches!(encoder_name, "hevc_nvenc" | "libx265") {
+        "hevc"
+    } else {
+        "h264"
+    };
+    add_ffmpeg_packet_output(&mut cmd, "0:v:0", format);
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     matches!(cmd.status(), Ok(s) if s.success())
 }
@@ -299,11 +305,23 @@ impl VideoEncoderEngine {
     }
 
     /// Encode one BGRA frame and return zero or more completed `EncodedFrame`s.
+    #[allow(dead_code)]
     pub fn encode_bgra(
         &mut self,
         bgra: &[u8],
         width: u32,
         height: u32,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedFrame>> {
+        self.encode_bgra_with_dirty(bgra, width, height, None, force_keyframe)
+    }
+
+    pub fn encode_bgra_with_dirty(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        dirty_rects: Option<&[DirtyRect]>,
         force_keyframe: bool,
     ) -> Result<Vec<EncodedFrame>> {
         if width != self.width || height != self.height {
@@ -313,9 +331,14 @@ impl VideoEncoderEngine {
         let ts = now_us();
         match &mut self.backend {
             ActiveBackend::Lossless(enc) => {
-                if let Some((data, is_kf)) =
-                    enc.encode(bgra, width, height, (width * 4) as usize, force_keyframe)?
-                {
+                if let Some((data, is_kf)) = enc.encode_with_dirty_rects(
+                    bgra,
+                    width,
+                    height,
+                    (width * 4) as usize,
+                    dirty_rects,
+                    force_keyframe,
+                )? {
                     let id = self.frame_id;
                     self.frame_id = self.frame_id.wrapping_add(1).max(1);
                     Ok(vec![EncodedFrame {
@@ -384,12 +407,93 @@ fn is_444_codec(codec: VideoCodec) -> bool {
     matches!(codec, VideoCodec::Hevc444 | VideoCodec::H264_444)
 }
 
-/// Persistent low-latency FFmpeg child process encoding raw BGRA -> Annex-B HEVC/H.264 YUV 4:4:4.
+type AccessUnit = (Vec<u8>, bool);
+
+fn add_ffmpeg_packet_output(cmd: &mut Command, stream: &str, format: &str) {
+    // Tee writes each packet length to stderr before its unchanged Annex B bytes
+    // to stdout. Keep both outputs flushed so the reader needs no idle timer.
+    let outputs = format!(
+        "[f=framecrc:flush_packets=1]pipe:2|[f={format}:fflags=-autobsf:flush_packets=1]pipe:1"
+    );
+    cmd.args(["-nostats", "-map", stream, "-f", "tee", &outputs]);
+}
+
+fn spawn_packet_encoder(cmd: &mut Command) -> Result<(Child, Receiver<AccessUnit>)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().context("spawn FFmpeg encoder")?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("missing FFmpeg encoder output pipes");
+    };
+    let (tx, rx) = bounded(2);
+    thread::spawn(move || {
+        if let Err(error) = read_ffmpeg_packets(BufReader::new(stderr), stdout, tx) {
+            tracing::warn!(%error, "FFmpeg encoder output interrupted");
+        }
+    });
+    Ok((child, rx))
+}
+
+fn read_ffmpeg_packets(
+    metadata: impl BufRead,
+    mut bitstream: impl Read,
+    tx: Sender<AccessUnit>,
+) -> Result<()> {
+    for line in metadata.split(b'\n') {
+        let line = line.context("read FFmpeg frame metadata")?;
+        let record = String::from_utf8_lossy(&line);
+        let Some((size, is_keyframe)) = parse_ffmpeg_packet(&record)? else {
+            debug!(target: "ffmpeg_enc", "{}", record.trim_end());
+            continue;
+        };
+        let mut data = vec![0; size];
+        bitstream
+            .read_exact(&mut data)
+            .context("read complete FFmpeg packet")?;
+        if tx.send((data, is_keyframe)).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn parse_ffmpeg_packet(record: &str) -> Result<Option<(usize, bool)>> {
+    let mut fields = record.split(',').map(str::trim);
+    if fields.next() != Some("0") {
+        return Ok(None);
+    }
+    // framecrc columns are stream index, DTS, PTS, duration, size, and checksum.
+    let size: usize = fields
+        .nth(3)
+        .context("missing FFmpeg packet size")?
+        .parse()
+        .context("invalid FFmpeg packet size")?;
+    anyhow::ensure!(
+        (1..=MAX_VIDEO_FRAME_SIZE).contains(&size),
+        "invalid FFmpeg packet size: {size}"
+    );
+    fields.next().context("missing FFmpeg packet checksum")?;
+
+    // framecrc omits F when AV_PKT_FLAG_KEY is the only flag.
+    let flags = fields.next().and_then(|field| field.strip_prefix("F=0x"));
+    let flags = flags
+        .map(|hex| u32::from_str_radix(hex, 16))
+        .transpose()?
+        .unwrap_or(1);
+    Ok(Some((size, flags & 1 != 0)))
+}
+
+/// Persistent FFmpeg process encoding raw BGRA to Annex B HEVC or H.264.
 struct FfmpegPipeEncoder {
     child: Child,
     stdin: Option<ChildStdin>,
-    au_rx: Receiver<(Vec<u8>, bool)>,
-    alive: Arc<AtomicBool>,
+    au_rx: Receiver<AccessUnit>,
     warmed_up: bool,
 }
 
@@ -422,8 +526,6 @@ impl FfmpegPipeEncoder {
             "warning",
             "-threads",
             "1",
-            "-fflags",
-            "nobuffer",
             "-flags",
             "low_delay",
         ]);
@@ -563,84 +665,10 @@ impl FfmpegPipeEncoder {
             VideoCodec::LosslessRgbTile => unreachable!(),
         };
 
-        cmd.args(["-flush_packets", "1", "-f", out_fmt, "pipe:1"]);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawn ffmpeg encoder ({encoder_name})"))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing ffmpeg stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing ffmpeg stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| anyhow!("missing ffmpeg stderr"))?;
-
-        let alive = Arc::new(AtomicBool::new(true));
-
-        // Drain stderr so ffmpeg never blocks on a full stderr pipe
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                debug!(target: "ffmpeg_enc", "{line}");
-            }
-        });
-
-        // Raw byte reader thread -> feeds splitter thread with tight queue (zero bloat)
-        let (chunk_tx, chunk_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = bounded(8);
-        let alive_reader = alive.clone();
-        thread::spawn(move || {
-            let mut stdout = stdout;
-            let mut buf = vec![0u8; 65536];
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if chunk_tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            alive_reader.store(false, Ordering::Relaxed);
-        });
-
-        // Annex-B Access Unit splitter thread with 400us idle-frame flush (ultra-low latency)
-        let (au_tx, au_rx) = bounded(2);
-        thread::spawn(move || {
-            let mut splitter = AnnexBAuSplitter::new(codec);
-            loop {
-                match chunk_rx.recv_timeout(Duration::from_micros(400)) {
-                    Ok(bytes) => {
-                        for au in splitter.push(&bytes) {
-                            if au_tx.send(au).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        if let Some(au) = splitter.flush_if_has_vcl() {
-                            if au_tx.send(au).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        if let Some(au) = splitter.flush_if_has_vcl() {
-                            let _ = au_tx.send(au);
-                        }
-                        break;
-                    }
-                }
-            }
-        });
+        add_ffmpeg_packet_output(&mut cmd, "0:v:0", out_fmt);
+        cmd.stdin(Stdio::piped());
+        let (mut child, au_rx) = spawn_packet_encoder(&mut cmd)?;
+        let stdin = child.stdin.take().context("missing FFmpeg encoder stdin")?;
 
         info!(encoder_name, ?codec, width, height, bitrate_k, fps, cq, "FFmpeg 4:4:4 encoder started");
 
@@ -648,15 +676,11 @@ impl FfmpegPipeEncoder {
             child,
             stdin: Some(stdin),
             au_rx,
-            alive,
             warmed_up: false,
         })
     }
 
-    fn push_frame(&mut self, bgra: &[u8]) -> Result<Vec<(Vec<u8>, bool)>> {
-        if !self.alive.load(Ordering::Relaxed) {
-            anyhow::bail!("ffmpeg encoder exited unexpectedly");
-        }
+    fn push_frame(&mut self, bgra: &[u8]) -> Result<Vec<AccessUnit>> {
         if let Some(ref mut stdin) = self.stdin {
             stdin.write_all(bgra).context("write raw BGRA frame to ffmpeg")?;
             stdin.flush()?;
@@ -697,9 +721,8 @@ impl Drop for FfmpegPipeEncoder {
 /// effortless 120/144 FPS), with `draw_mouse=0` for 0ms client-side hardware cursor rendering.
 pub struct ZeroCopyDdaEncoder {
     child: Child,
-    au_rx: Receiver<(Vec<u8>, bool)>,
-    alive: Arc<AtomicBool>,
-    initial_au: Option<(Vec<u8>, bool)>,
+    au_rx: Receiver<AccessUnit>,
+    initial_au: Option<AccessUnit>,
     pub width: u32,
     pub height: u32,
     pub codec: VideoCodec,
@@ -741,7 +764,7 @@ impl ZeroCopyDdaEncoder {
             let nv_cq = config.cq.clamp(16, 35).max(22);
             let draw_flag = if draw_mouse { 1 } else { 0 };
             let filter = format!(
-                "ddagrab=output_idx={monitor_index}:framerate={fps}:draw_mouse={draw_flag}:dup_frames=0"
+                "ddagrab=output_idx={monitor_index}:framerate={fps}:draw_mouse={draw_flag}:dup_frames=0[capture]"
             );
 
             let mut cmd = Command::new(ff);
@@ -751,8 +774,6 @@ impl ZeroCopyDdaEncoder {
                 "warning",
                 "-threads",
                 "1",
-                "-fflags",
-                "nobuffer",
                 "-flags",
                 "low_delay",
                 "-filter_complex",
@@ -793,88 +814,10 @@ impl ZeroCopyDdaEncoder {
                 "0",
                 "-temporal-aq",
                 "0",
-                "-flush_packets",
-                "1",
-                "-f",
-                "hevc",
-                "pipe:1",
             ]);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-
-            let mut child = cmd
-                .spawn()
-                .context("spawn zero-copy ddagrab -> hevc_nvenc")?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| anyhow!("missing ddagrab stdout"))?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| anyhow!("missing ddagrab stderr"))?;
-
-            let alive = Arc::new(AtomicBool::new(true));
-
-            thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    debug!(target: "ffmpeg_dda", "{line}");
-                }
-            });
-
-            let (chunk_tx, chunk_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = bounded(8);
-            let alive_reader = alive.clone();
-            thread::spawn(move || {
-                let mut stdout = stdout;
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    match stdout.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if chunk_tx.send(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                alive_reader.store(false, Ordering::Relaxed);
-            });
-
-            let (au_tx, au_rx) = bounded(2);
-            thread::spawn(move || {
-                let mut splitter = AnnexBAuSplitter::new(VideoCodec::HevcHardware);
-                loop {
-                    match chunk_rx.recv_timeout(Duration::from_micros(400)) {
-                        Ok(bytes) => {
-                            for au in splitter.push(&bytes) {
-                                if au_tx.send(au).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if let Some(au) = splitter.flush_if_has_vcl() {
-                                if au_tx.send(au).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(RecvTimeoutError::Disconnected) => {
-                            if let Some(au) = splitter.flush_if_has_vcl() {
-                                let _ = au_tx.send(au);
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
+            add_ffmpeg_packet_output(&mut cmd, "[capture]", "hevc");
+            cmd.stdin(Stdio::null());
+            let (mut child, au_rx) = spawn_packet_encoder(&mut cmd)?;
 
             // Verify first GPU zero-copy keyframe arrives within 800ms; otherwise cleanly fall back
             let first_au = match au_rx.recv_timeout(Duration::from_millis(800)) {
@@ -899,7 +842,6 @@ impl ZeroCopyDdaEncoder {
             Ok(Self {
                 child,
                 au_rx,
-                alive,
                 initial_au: Some(first_au),
                 width,
                 height,
@@ -924,10 +866,6 @@ impl ZeroCopyDdaEncoder {
                 is_keyframe: is_kf,
                 data,
             }));
-        }
-
-        if !self.alive.load(Ordering::Relaxed) {
-            anyhow::bail!("ddagrab zero-copy encoder exited");
         }
 
         match self.au_rx.recv_timeout(timeout) {
@@ -960,167 +898,31 @@ impl Drop for ZeroCopyDdaEncoder {
     }
 }
 
-/// Splits a raw Annex-B HEVC or H.264 byte stream into complete Access Units (1 frame per AU).
-struct AnnexBAuSplitter {
-    codec: VideoCodec,
-    raw_buf: Vec<u8>,
-    current_au: Vec<u8>,
-    has_vcl: bool,
-    current_is_keyframe: bool,
-}
-
-impl AnnexBAuSplitter {
-    fn new(codec: VideoCodec) -> Self {
-        Self {
-            codec,
-            raw_buf: Vec::with_capacity(256 * 1024),
-            current_au: Vec::with_capacity(256 * 1024),
-            has_vcl: false,
-            current_is_keyframe: false,
-        }
-    }
-
-    fn push(&mut self, bytes: &[u8]) -> Vec<(Vec<u8>, bool)> {
-        self.raw_buf.extend_from_slice(bytes);
-        let mut completed = Vec::new();
-
-        // Find all Annex-B start codes (`00 00 01` or `00 00 00 01`)
-        let starts = find_start_codes(&self.raw_buf);
-        if starts.len() < 2 {
-            return completed;
-        }
-
-        // Process all complete NAL units up to the last start code (keep tail in raw_buf)
-        for i in 0..starts.len() - 1 {
-            let (pos, sc_len) = starts[i];
-            let (next_pos, _) = starts[i + 1];
-            if next_pos <= pos + sc_len {
-                continue;
-            }
-            let nal = &self.raw_buf[pos..next_pos];
-            Self::ingest_nal_into(
-                self.codec,
-                &mut self.current_au,
-                &mut self.has_vcl,
-                &mut self.current_is_keyframe,
-                nal,
-                sc_len,
-                &mut completed,
-            );
-        }
-
-        let last_start = starts[starts.len() - 1].0;
-        self.raw_buf.drain(0..last_start);
-        completed
-    }
-
-    /// Flush the tail NAL + current AU when the encoder goes momentarily idle (end of burst).
-    fn flush_if_has_vcl(&mut self) -> Option<(Vec<u8>, bool)> {
-        let starts = find_start_codes(&self.raw_buf);
-        if let Some(&(pos, sc_len)) = starts.first() {
-            if pos == 0 && self.raw_buf.len() > sc_len {
-                let tail = std::mem::take(&mut self.raw_buf);
-                let mut completed = Vec::new();
-                Self::ingest_nal_into(
-                    self.codec,
-                    &mut self.current_au,
-                    &mut self.has_vcl,
-                    &mut self.current_is_keyframe,
-                    &tail,
-                    sc_len,
-                    &mut completed,
-                );
-                if let Some(first) = completed.into_iter().next() {
-                    return Some(first);
-                }
-            }
-        }
-        if self.has_vcl && !self.current_au.is_empty() {
-            let au = std::mem::take(&mut self.current_au);
-            let is_kf = self.current_is_keyframe;
-            self.has_vcl = false;
-            self.current_is_keyframe = false;
-            return Some((au, is_kf));
-        }
-        None
-    }
-
-    fn ingest_nal_into(
-        codec: VideoCodec,
-        current_au: &mut Vec<u8>,
-        has_vcl: &mut bool,
-        current_is_keyframe: &mut bool,
-        nal: &[u8],
-        sc_len: usize,
-        out: &mut Vec<(Vec<u8>, bool)>,
-    ) {
-        let header_byte = nal[sc_len];
-        let (is_aud, is_param, is_vcl, is_idr, is_first_slice) = match codec {
-            VideoCodec::Hevc444 | VideoCodec::HevcHardware => {
-                let nal_type = (header_byte >> 1) & 0x3f;
-                let aud = nal_type == 35;
-                let param = matches!(nal_type, 32..=34 | 39); // VPS/SPS/PPS/Prefix SEI
-                let vcl = nal_type <= 31;
-                let idr = matches!(nal_type, 19..=21); // IDR_W_RADL, IDR_N_LP, CRA_NUT
-                let first_slice = vcl && nal.len() > sc_len + 2 && (nal[sc_len + 2] & 0x80) != 0;
-                (aud, param, vcl, idr, first_slice)
-            }
-            VideoCodec::H264_444 => {
-                let nal_type = header_byte & 0x1f;
-                let aud = nal_type == 9;
-                let param = matches!(nal_type, 6 | 7 | 8); // SEI/SPS/PPS
-                let vcl = matches!(nal_type, 1..=5);
-                let idr = nal_type == 5;
-                let first_slice = vcl && nal.len() > sc_len + 1 && (nal[sc_len + 1] & 0x80) != 0;
-                (aud, param, vcl, idr, first_slice)
-            }
-            VideoCodec::LosslessRgbTile => (false, false, false, false, false),
-        };
-
-        // Start a new AU if we already accumulated a VCL slice and hit an AUD, parameter set, or new picture's first slice
-        if *has_vcl && (is_aud || is_param || is_first_slice) {
-            let au = std::mem::take(current_au);
-            let is_kf = *current_is_keyframe;
-            *has_vcl = false;
-            *current_is_keyframe = false;
-            if !au.is_empty() {
-                out.push((au, is_kf));
-            }
-        }
-
-        current_au.extend_from_slice(nal);
-        if is_vcl {
-            *has_vcl = true;
-        }
-        if is_idr {
-            *current_is_keyframe = true;
-        }
-    }
-}
-
-fn find_start_codes(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 3 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                out.push((i, 3));
-                i += 3;
-                continue;
-            } else if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                out.push((i, 4));
-                i += 4;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_packet_reader_respects_sizes_and_keyframe_flags() {
+        let stderr = b"#tb 0: 1/60\nwarning message\n\
+                       0, 0, 0, 1, 4, 0x00000001, S=1\n\
+                       0, 1, 1, 1, 3, 0x00000002, F=0x0\n";
+        let payload: &[u8] = &[0, 0, 1, 34, 5, 6, 7];
+        let (tx, rx) = bounded(2);
+        read_ffmpeg_packets(stderr.as_slice(), payload, tx).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), (vec![0, 0, 1, 34], true));
+        assert_eq!(rx.try_recv().unwrap(), (vec![5, 6, 7], false));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ffmpeg_packet_reader_rejects_truncated_packets() {
+        let stderr = b"0, 0, 0, 1, 4, 0x00000001\n";
+        let payload: &[u8] = &[0, 0, 1];
+        let (tx, rx) = bounded(1);
+        assert!(read_ffmpeg_packets(stderr.as_slice(), payload, tx).is_err());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn hevc_444_hardware_encode_produces_valid_access_units() {

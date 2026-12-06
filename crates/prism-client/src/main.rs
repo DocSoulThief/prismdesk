@@ -29,10 +29,10 @@ use prism_proto::{
     parse_peer_id, ControlMessage, CursorShapeKind, InputEvent, MouseButton, StreamConfig,
     VideoCodec,
 };
-use renderer::{VideoRenderer, VideoViewport};
+use renderer::{VideoRenderer, VideoViewport, ViewScaleMode};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -122,6 +122,7 @@ struct UiForm {
     show_hud: bool,
     relative_mouse: bool,
     fullscreen: bool,
+    pixel_1to1: bool,
     swap_cmd_ctrl: bool,
     privacy_screen: bool,
     auto_reconnect: bool,
@@ -166,6 +167,7 @@ impl UiForm {
             show_hud: true,
             relative_mouse: false,
             fullscreen: false,
+            pixel_1to1: false,
             swap_cmd_ctrl: cfg!(target_os = "macos"),
             privacy_screen: false,
             auto_reconnect: true,
@@ -271,11 +273,25 @@ struct PrismApp {
     active_thumb_key: Option<String>,
     last_thumb_capture: Option<Instant>,
     thumbs_loaded: bool,
+    repaint_queued: Arc<AtomicBool>,
+    redraw_pending: bool,
+    hovered_file: Option<std::path::PathBuf>,
+    hud_last_hover: Instant,
 }
 
 impl PrismApp {
     fn sync_probe_targets(&self) {
         *self.probe_devices_shared.lock() = self.saved_devices.clone();
+    }
+
+    fn request_redraw_coalesced(&mut self) {
+        if self.redraw_pending {
+            return;
+        }
+        if let Some(ref gpu) = self.gpu {
+            self.redraw_pending = true;
+            gpu.window.request_redraw();
+        }
     }
 
     fn trigger_connect(&mut self) {
@@ -307,6 +323,13 @@ impl PrismApp {
                         return;
                     }
                 };
+                if addr.ip().is_loopback() && !self.args.auto_connect {
+                    self.form.error_banner = Some(
+                        "不能直接连接本机回环地址（会导致无限套娃自控），请输入远端主机的局域网或 Tailscale IP"
+                            .into(),
+                    );
+                    return;
+                }
                 (ConnectTarget::Direct(addr), 0)
             }
             ConnectMode::PublicPeerId => {
@@ -333,12 +356,15 @@ impl PrismApp {
             }
         };
 
-        // Persist as a UU-style quick-connect device card
-        let saved = self.form.to_saved();
-        self.active_thumb_key = Some(saved.thumb_key());
-        self.last_thumb_capture = None;
-        upsert_device(&mut self.saved_devices, saved);
-        self.sync_probe_targets();
+        // Persist as a UU-style quick-connect device card (skip CLI --auto-connect & loopback targets)
+        let is_loopback_target = matches!(target, ConnectTarget::Direct(a) if a.ip().is_loopback());
+        if !self.args.auto_connect && !is_loopback_target {
+            let saved = self.form.to_saved();
+            self.active_thumb_key = Some(saved.thumb_key());
+            self.last_thumb_capture = None;
+            upsert_device(&mut self.saved_devices, saved);
+            self.sync_probe_targets();
+        }
 
         let params = ConnectParams {
             target,
@@ -347,8 +373,11 @@ impl PrismApp {
             preferred_config: self.form.stream_config(),
         };
         let proxy = self.proxy.clone();
+        let repaint_queued = self.repaint_queued.clone();
         let wake = Arc::new(move || {
-            let _ = proxy.send_event(UserEvent::WakeRepaint);
+            if !repaint_queued.swap(true, Ordering::AcqRel) {
+                let _ = proxy.send_event(UserEvent::WakeRepaint);
+            }
         });
         start_session(self.shared.clone(), params, wake);
     }
@@ -441,28 +470,6 @@ impl PrismApp {
             return;
         };
 
-        if let Some(frame) = self.shared.latest_frame.lock().take() {
-            gpu.video_renderer.upload_frame(&gpu.device, &gpu.queue, &frame);
-            if let Some(ref key) = self.active_thumb_key {
-                let due = self
-                    .last_thumb_capture
-                    .map(|t| t.elapsed() >= Duration::from_secs(15))
-                    .unwrap_or(true);
-                if due {
-                    self.last_thumb_capture = Some(Instant::now());
-                    let key_owned = key.clone();
-                    let pending = self.pending_thumb_updates.clone();
-                    let proxy = self.proxy.clone();
-                    std::thread::spawn(move || {
-                        if let Some((w, h, rgba)) = save_thumbnail_from_frame(&key_owned, &frame) {
-                            pending.lock().push((key_owned, w, h, rgba));
-                            let _ = proxy.send_event(UserEvent::WakeRepaint);
-                        }
-                    });
-                }
-            }
-        }
-
         // Load cached live desktop thumbnails once at startup & apply any freshly captured screenshots
         if !self.thumbs_loaded {
             self.thumbs_loaded = true;
@@ -492,6 +499,8 @@ impl PrismApp {
             }
         }
 
+        // Acquire the swapchain drawable FIRST (Fifo VSync may block here), then pop the newest
+        // decoded frame immediately before GPU upload so we never present a frame aged during VSync wait.
         let output = match gpu.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -503,6 +512,60 @@ impl PrismApp {
                 return;
             }
         };
+
+        let ready_frame = self.shared.latest_frame.lock().take();
+        let decoded_at = ready_frame.as_ref().map(|ready| ready.decoded_at);
+        if let Some(ready) = ready_frame {
+            let frame = ready.frame;
+            let upload_t0 = Instant::now();
+            gpu.video_renderer.upload_frame(&gpu.device, &gpu.queue, &frame);
+            let upload_us = upload_t0.elapsed().as_micros() as u64;
+            self.shared.stats.lock().upload_ms = Some(upload_us as f32 / 1000.0);
+            static PROFILE_UPLOAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *PROFILE_UPLOAD.get_or_init(|| std::env::var_os("PRISMDESK_PROFILE_COPY").is_some())
+            {
+                static UP_SAMPLES: std::sync::OnceLock<Mutex<Vec<u64>>> =
+                    std::sync::OnceLock::new();
+                let mut s = UP_SAMPLES.get_or_init(|| Mutex::new(Vec::new())).lock();
+                s.push(upload_us);
+                if s.len() >= 60 {
+                    s.sort_unstable();
+                    let p50 = s[s.len() / 2] as f64 / 1000.0;
+                    let p95 = s[(s.len() * 95) / 100] as f64 / 1000.0;
+                    let st = self.shared.stats.lock();
+                    info!(
+                        res = format!("{}x{}", st.frame_width, st.frame_height),
+                        pixel_format = st.pixel_format,
+                        color_range = st.color_range,
+                        wgpu_upload_p50_ms = p50,
+                        wgpu_upload_p95_ms = p95,
+                        "GPU texture upload overhead"
+                    );
+                    s.clear();
+                }
+            }
+            if let Some(ref key) = self.active_thumb_key {
+                let due = self
+                    .last_thumb_capture
+                    .map(|t| t.elapsed() >= Duration::from_secs(15))
+                    .unwrap_or(true);
+                if due {
+                    self.last_thumb_capture = Some(Instant::now());
+                    let key_owned = key.clone();
+                    let pending = self.pending_thumb_updates.clone();
+                    let proxy = self.proxy.clone();
+                    let repaint_queued = self.repaint_queued.clone();
+                    std::thread::spawn(move || {
+                        if let Some((w, h, rgba)) = save_thumbnail_from_frame(&key_owned, &frame) {
+                            pending.lock().push((key_owned, w, h, rgba));
+                            if !repaint_queued.swap(true, Ordering::AcqRel) {
+                                let _ = proxy.send_event(UserEvent::WakeRepaint);
+                            }
+                        }
+                    });
+                }
+            }
+        }
 
         let view = output
             .texture
@@ -516,7 +579,12 @@ impl PrismApp {
 
         let win_w = gpu.surface_config.width;
         let win_h = gpu.surface_config.height;
-        gpu.last_viewport = gpu.video_renderer.render(&mut encoder, &view, win_w, win_h);
+        gpu.video_renderer.scale_mode = if self.form.pixel_1to1 {
+            ViewScaleMode::Pixel1To1
+        } else {
+            ViewScaleMode::Fit
+        };
+        gpu.last_viewport = gpu.video_renderer.render(&gpu.queue, &mut encoder, &view, win_w, win_h);
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let conn_state = self.shared.conn_state.lock().clone();
@@ -567,6 +635,29 @@ impl PrismApp {
         });
         let mut act = ui::UiActions::default();
 
+        let hovered_file_name = self
+            .hovered_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        let viewport_1to1_norm = if self.form.pixel_1to1
+            && (gpu.last_viewport.src_w < 0.999 || gpu.last_viewport.src_h < 0.999)
+        {
+            Some((
+                gpu.last_viewport.src_x,
+                gpu.last_viewport.src_y,
+                gpu.last_viewport.src_w,
+                gpu.last_viewport.src_h,
+            ))
+        } else {
+            None
+        };
+        let mut hud_hovered_now = false;
+        let hud_auto_collapsed = self.form.show_hud
+            && self.hud_last_hover.elapsed() >= Duration::from_secs(3)
+            && !gpu.egui_ctx.memory(|m| m.any_popup_open());
+
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             let mut view = ui::UiViewState {
                 form: &mut self.form,
@@ -588,9 +679,16 @@ impl PrismApp {
                 toast: toast.as_deref(),
                 is_muted: &mut is_muted,
                 reconnecting_attempt,
+                hovered_file_name: hovered_file_name.as_deref(),
+                hud_auto_collapsed,
+                hud_hovered_now: &mut hud_hovered_now,
+                viewport_1to1_norm,
             };
             act = ui::render_ui(ctx, &mut view);
         });
+        if hud_hovered_now || gpu.egui_ctx.memory(|m| m.any_popup_open()) {
+            self.hud_last_hover = Instant::now();
+        }
 
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
@@ -652,6 +750,10 @@ impl PrismApp {
 
         gpu.queue.submit(std::iter::once(encoder.finish()));
         output.present();
+        if let Some(decoded_at) = decoded_at {
+            self.shared.stats.lock().decode_to_present_ms =
+                Some(decoded_at.elapsed().as_secs_f32() * 1000.0);
+        }
 
         // Execute deferred UI actions
         if let Some(msg) = act.toast_msg {
@@ -744,6 +846,25 @@ impl PrismApp {
         if act.toggle_fs {
             self.toggle_fullscreen();
         }
+        if let Some(enable_1to1) = act.toggle_pixel_1to1 {
+            self.form.pixel_1to1 = enable_1to1;
+            if let Some(ref mut gpu) = self.gpu {
+                gpu.video_renderer.scale_mode = if enable_1to1 {
+                    ViewScaleMode::Pixel1To1
+                } else {
+                    ViewScaleMode::Fit
+                };
+                if enable_1to1 {
+                    let vw = gpu.video_renderer.video_width as f32;
+                    let vh = gpu.video_renderer.video_height as f32;
+                    let ww = gpu.surface_config.width as f32;
+                    let wh = gpu.surface_config.height as f32;
+                    gpu.video_renderer.pan_x = ((vw - ww) * 0.5).max(0.0).floor();
+                    gpu.video_renderer.pan_y = ((vh - wh) * 0.5).max(0.0).floor();
+                }
+            }
+            self.request_redraw_coalesced();
+        }
         if let Some(mon) = act.switch_monitor {
             self.shared
                 .send_control(ControlMessage::SwitchMonitor { monitor_index: mon });
@@ -809,6 +930,10 @@ impl PrismApp {
                     .request_repaint_after(Duration::from_millis(500));
             }
         }
+        // If a newer frame arrived while we were presenting, schedule the next redraw immediately
+        if self.shared.latest_frame.lock().is_some() {
+            self.request_redraw_coalesced();
+        }
     }
 }
 impl ApplicationHandler<UserEvent> for PrismApp {
@@ -826,6 +951,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             .with_title("PrismDesk v1.0.0 · 4:4:4 原画远程控制")
             .with_window_icon(win_icon)
             .with_inner_size(LogicalSize::new(1240.0, 760.0))
+            .with_theme(Some(winit::window::Theme::Dark))
             .with_visible(!self.args.minimized);
         let window = Arc::new(
             event_loop
@@ -856,11 +982,19 @@ impl ApplicationHandler<UserEvent> for PrismApp {
         .expect("create wgpu device");
 
         let caps = surface.get_capabilities(&adapter);
+        // Prefer non-sRGB Bgra8Unorm/Rgba8Unorm so egui dark-glass UI has true deep contrast
+        // (VideoRenderer outputs exact sRGB directly when output_is_srgb == false).
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            })
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
             .unwrap_or(caps.formats[0]);
 
         let size = window.inner_size();
@@ -923,17 +1057,16 @@ impl ApplicationHandler<UserEvent> for PrismApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::WakeRepaint => {
-                if let Some(ref gpu) = self.gpu {
-                    gpu.window.request_redraw();
-                }
+                self.repaint_queued.store(false, Ordering::Release);
+                self.request_redraw_coalesced();
             }
             UserEvent::TrayShow => {
                 if let Some(ref gpu) = self.gpu {
                     gpu.window.set_visible(true);
                     gpu.window.set_minimized(false);
                     gpu.window.focus_window();
-                    gpu.window.request_redraw();
                 }
+                self.request_redraw_coalesced();
             }
             UserEvent::TrayExit => {
                 self.shared.disconnect();
@@ -967,15 +1100,15 @@ impl ApplicationHandler<UserEvent> for PrismApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let egui_consumed = if let Some(ref mut gpu) = self.gpu {
+        let (egui_consumed, egui_repaint) = if let Some(ref mut gpu) = self.gpu {
             let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-            if resp.repaint {
-                gpu.window.request_redraw();
-            }
-            resp.consumed
+            (resp.consumed, resp.repaint)
         } else {
-            false
+            (false, false)
         };
+        if egui_repaint {
+            self.request_redraw_coalesced();
+        }
 
         match event {
             WindowEvent::CloseRequested => {
@@ -1005,19 +1138,36 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                 self.host_mgr.stop();
                 event_loop.exit();
             }
+            WindowEvent::HoveredFile(path) => {
+                if self.is_connected() && path.is_file() {
+                    self.hovered_file = Some(path);
+                    self.request_redraw_coalesced();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if self.hovered_file.take().is_some() {
+                    self.request_redraw_coalesced();
+                }
+            }
             WindowEvent::DroppedFile(path) => {
+                self.hovered_file = None;
                 if self.is_connected() && path.is_file() {
                     self.shared.queue_file_upload(path);
                 }
+                self.request_redraw_coalesced();
             }
             WindowEvent::Resized(new_size) => {
+                let mut resized = false;
                 if let Some(ref mut gpu) = self.gpu {
                     if new_size.width > 0 && new_size.height > 0 {
                         gpu.surface_config.width = new_size.width;
                         gpu.surface_config.height = new_size.height;
                         gpu.surface.configure(&gpu.device, &gpu.surface_config);
-                        gpu.window.request_redraw();
+                        resized = true;
                     }
+                }
+                if resized {
+                    self.request_redraw_coalesced();
                 }
             }
             WindowEvent::Focused(false) => {
@@ -1039,11 +1189,29 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             } => {
                 let pressed = state == ElementState::Pressed;
                 if pressed && self.is_connected() {
+                    if code == KeyCode::F8 {
+                        self.form.pixel_1to1 = !self.form.pixel_1to1;
+                        if let Some(ref mut gpu) = self.gpu {
+                            gpu.video_renderer.scale_mode = if self.form.pixel_1to1 {
+                                ViewScaleMode::Pixel1To1
+                            } else {
+                                ViewScaleMode::Fit
+                            };
+                            if self.form.pixel_1to1 {
+                                let vw = gpu.video_renderer.video_width as f32;
+                                let vh = gpu.video_renderer.video_height as f32;
+                                let ww = gpu.surface_config.width as f32;
+                                let wh = gpu.surface_config.height as f32;
+                                gpu.video_renderer.pan_x = ((vw - ww) * 0.5).max(0.0).floor();
+                                gpu.video_renderer.pan_y = ((vh - wh) * 0.5).max(0.0).floor();
+                            }
+                        }
+                        self.request_redraw_coalesced();
+                        return;
+                    }
                     if code == KeyCode::F9 {
                         self.form.show_hud = !self.form.show_hud;
-                        if let Some(ref gpu) = self.gpu {
-                            gpu.window.request_redraw();
-                        }
+                        self.request_redraw_coalesced();
                         return;
                     }
                     if code == KeyCode::F10 {
@@ -1070,8 +1238,62 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.is_connected() && position.y <= 32.0 {
+                    let was_collapsed =
+                        self.hud_last_hover.elapsed() >= Duration::from_secs(3);
+                    self.hud_last_hover = Instant::now();
+                    if was_collapsed {
+                        self.request_redraw_coalesced();
+                    }
+                }
                 if self.is_connected() && !self.form.relative_mouse && !egui_consumed {
-                    if let Some(ref gpu) = self.gpu {
+                    let mut panned = false;
+                    if let Some(ref mut gpu) = self.gpu {
+                        // In 1:1 physical pixel mode, moving cursor into the outer 12% edge margin smoothly pans
+                        if self.form.pixel_1to1 {
+                            let ww = gpu.surface_config.width as f32;
+                            let wh = gpu.surface_config.height as f32;
+                            let vw = gpu.video_renderer.video_width as f32;
+                            let vh = gpu.video_renderer.video_height as f32;
+                            let max_px = (vw - ww).max(0.0);
+                            let max_py = (vh - wh).max(0.0);
+                            let px = position.x as f32;
+                            let py = position.y as f32;
+                            if max_px > 0.0 && ww > 1.0 {
+                                let edge = (ww * 0.12).max(48.0);
+                                let step = if px < edge {
+                                    -((1.0 - px / edge) * 32.0)
+                                } else if px > ww - edge {
+                                    ((px - (ww - edge)) / edge) * 32.0
+                                } else {
+                                    0.0
+                                };
+                                if step.abs() >= 1.0 {
+                                    let next = (gpu.video_renderer.pan_x + step).clamp(0.0, max_px).floor();
+                                    if (next - gpu.video_renderer.pan_x).abs() >= 1.0 {
+                                        gpu.video_renderer.pan_x = next;
+                                        panned = true;
+                                    }
+                                }
+                            }
+                            if max_py > 0.0 && wh > 1.0 {
+                                let edge = (wh * 0.12).max(48.0);
+                                let step = if py < edge {
+                                    -((1.0 - py / edge) * 32.0)
+                                } else if py > wh - edge {
+                                    ((py - (wh - edge)) / edge) * 32.0
+                                } else {
+                                    0.0
+                                };
+                                if step.abs() >= 1.0 {
+                                    let next = (gpu.video_renderer.pan_y + step).clamp(0.0, max_py).floor();
+                                    if (next - gpu.video_renderer.pan_y).abs() >= 1.0 {
+                                        gpu.video_renderer.pan_y = next;
+                                        panned = true;
+                                    }
+                                }
+                            }
+                        }
                         if let Some((nx, ny)) =
                             gpu.last_viewport
                                 .map_pointer(position.x as f32, position.y as f32)
@@ -1079,6 +1301,9 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                             self.shared
                                 .send_input(InputEvent::MouseMoveAbs { x: nx, y: ny });
                         }
+                    }
+                    if panned {
+                        self.request_redraw_coalesced();
                     }
                 }
             }
@@ -1135,6 +1360,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.redraw_pending = false;
                 self.render_frame();
             }
             _ => {}
@@ -1380,6 +1606,7 @@ fn main() -> Result<()> {
         );
     }
 
+    let repaint_queued = Arc::new(AtomicBool::new(false));
     let mut app = PrismApp {
         form,
         active_tab,
@@ -1410,6 +1637,10 @@ fn main() -> Result<()> {
         active_thumb_key: None,
         last_thumb_capture: None,
         thumbs_loaded: false,
+        repaint_queued,
+        redraw_pending: false,
+        hovered_file: None,
+        hud_last_hover: Instant::now(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())

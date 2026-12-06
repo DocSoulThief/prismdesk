@@ -3,6 +3,24 @@ use anyhow::Context;
 /// Tile edge size in pixels for pure-Rust lossless RGB dirty-rect encoding.
 pub const TILE_SIZE: u32 = 64;
 
+/// Pixel rectangle in frame coordinates `[0..width, 0..height)` marking a changed region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decoded lossless tile update metadata returned by `LosslessTileDecoder::decode`.
+#[derive(Debug, Clone)]
+pub struct DecodedTileUpdate {
+    pub width: u32,
+    pub height: u32,
+    pub dirty_rects: Vec<DirtyRect>,
+    pub is_full_frame: bool,
+}
+
 /// Fast FNV-1a 64-bit hash for dirty-tile change detection.
 #[inline]
 fn hash_tile(bgra: &[u8], stride: usize, tx: u32, ty: u32, tw: u32, th: u32) -> u64 {
@@ -58,6 +76,21 @@ impl LosslessTileEncoder {
         stride: usize,
         force_full: bool,
     ) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
+        self.encode_with_dirty_rects(bgra, width, height, stride, None, force_full)
+    }
+
+    /// Encode a BGRA frame using optional OS capture dirty rects (`dirty_rects`) to skip hashing
+    /// untouched tiles. Falls back to full-frame scan when `force_full` is true, dimensions change,
+    /// or `dirty_rects` is `None`.
+    pub fn encode_with_dirty_rects(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        dirty_rects: Option<&[DirtyRect]>,
+        force_full: bool,
+    ) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
         let cols = width.div_ceil(TILE_SIZE);
         let rows = height.div_ceil(TILE_SIZE);
         let total_tiles = (cols * rows) as usize;
@@ -69,6 +102,44 @@ impl LosslessTileEncoder {
             self.height = height;
             self.tile_hashes = vec![0u64; total_tiles];
         }
+
+        // Build candidate tile mask from OS capture dirty rects when available
+        let candidate_mask: Option<Vec<bool>> = if !is_keyframe {
+            if let Some(rects) = dirty_rects {
+                if rects.is_empty() {
+                    return Ok(None);
+                }
+                let mut mask = vec![false; total_tiles];
+                let mut any = false;
+                for r in rects {
+                    let rx0 = r.x.min(width);
+                    let ry0 = r.y.min(height);
+                    let rx1 = r.x.saturating_add(r.width).min(width);
+                    let ry1 = r.y.saturating_add(r.height).min(height);
+                    if rx1 <= rx0 || ry1 <= ry0 {
+                        continue;
+                    }
+                    let c0 = rx0 / TILE_SIZE;
+                    let c1 = (rx1 - 1) / TILE_SIZE;
+                    let r0 = ry0 / TILE_SIZE;
+                    let r1 = (ry1 - 1) / TILE_SIZE;
+                    for row in r0..=r1.min(rows.saturating_sub(1)) {
+                        for col in c0..=c1.min(cols.saturating_sub(1)) {
+                            mask[(row * cols + col) as usize] = true;
+                            any = true;
+                        }
+                    }
+                }
+                if !any {
+                    return Ok(None);
+                }
+                Some(mask)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let mut raw_payload = Vec::new();
         // Header inside compressed stream: width(4) + height(4) + tile_count(4)
@@ -83,9 +154,14 @@ impl LosslessTileEncoder {
             let ty = row * TILE_SIZE;
             let th = (height - ty).min(TILE_SIZE);
             for col in 0..cols {
+                let idx = (row * cols + col) as usize;
+                if let Some(ref mask) = candidate_mask {
+                    if !mask[idx] {
+                        continue;
+                    }
+                }
                 let tx = col * TILE_SIZE;
                 let tw = (width - tx).min(TILE_SIZE);
-                let idx = (row * cols + col) as usize;
 
                 let h = hash_tile(bgra, stride, tx, ty, tw, th);
                 if is_keyframe || self.tile_hashes[idx] != h {
@@ -148,8 +224,8 @@ impl LosslessTileDecoder {
     }
 
     /// Decode a compressed dirty-tile packet into `self.rgba`.
-    /// Returns `(width, height)` on success.
-    pub fn decode(&mut self, compressed: &[u8]) -> anyhow::Result<(u32, u32)> {
+    /// Returns dimensions, changed dirty rects, and whether a full-frame upload is required.
+    pub fn decode(&mut self, compressed: &[u8]) -> anyhow::Result<DecodedTileUpdate> {
         let raw = zstd::stream::decode_all(compressed).context("zstd decompress lossless tiles")?;
         if raw.len() < 12 {
             anyhow::bail!("Lossless tile frame too short");
@@ -163,7 +239,8 @@ impl LosslessTileDecoder {
         }
 
         let needed = (width as usize) * (height as usize) * 4;
-        if self.width != width || self.height != height || self.rgba.len() != needed {
+        let resized = self.width != width || self.height != height || self.rgba.len() != needed;
+        if resized {
             self.width = width;
             self.height = height;
             self.rgba.resize(needed, 255);
@@ -171,6 +248,7 @@ impl LosslessTileDecoder {
 
         let mut cursor = 12usize;
         let dst_stride = (width as usize) * 4;
+        let mut dirty_rects = Vec::with_capacity(tile_count as usize);
 
         for _ in 0..tile_count {
             if cursor + 8 > raw.len() {
@@ -190,6 +268,13 @@ impl LosslessTileDecoder {
                 anyhow::bail!("Invalid tile bounds or truncated pixel data");
             }
 
+            dirty_rects.push(DirtyRect {
+                x: tx as u32,
+                y: ty as u32,
+                width: tw as u32,
+                height: th as u32,
+            });
+
             for r in 0..th {
                 let dst_off = (ty + r) * dst_stride + tx * 4;
                 let dst_row = &mut self.rgba[dst_off..dst_off + tw * 4];
@@ -204,7 +289,15 @@ impl LosslessTileDecoder {
             }
         }
 
-        Ok((width, height))
+        let total_tiles = (width.div_ceil(TILE_SIZE) * height.div_ceil(TILE_SIZE)) as usize;
+        let is_full_frame = resized || dirty_rects.len().saturating_mul(2) >= total_tiles;
+
+        Ok(DecodedTileUpdate {
+            width,
+            height,
+            dirty_rects,
+            is_full_frame,
+        })
     }
 }
 
@@ -234,8 +327,9 @@ mod tests {
         // First frame (full)
         let (pkt1, is_kf) = enc.encode(&bgra, w, h, (w * 4) as usize, false).unwrap().unwrap();
         assert!(is_kf);
-        let (dw, dh) = dec.decode(&pkt1).unwrap();
-        assert_eq!((dw, dh), (w, h));
+        let u1 = dec.decode(&pkt1).unwrap();
+        assert_eq!((u1.width, u1.height), (w, h));
+        assert!(u1.is_full_frame);
 
         for y in 0..h {
             for x in 0..w {
@@ -258,8 +352,110 @@ mod tests {
         let (pkt2, is_kf2) = enc.encode(&bgra, w, h, (w * 4) as usize, false).unwrap().unwrap();
         assert!(!is_kf2);
         assert!(pkt2.len() < pkt1.len());
+        let u2 = dec.decode(&pkt2).unwrap();
+        assert!(!u2.is_full_frame);
+        assert_eq!(u2.dirty_rects.len(), 1);
+        assert_eq!(u2.dirty_rects[0], DirtyRect { x: 0, y: 0, width: 64, height: 64 });
+
+        // Dirty-rect constrained encode skips untouched regions and updates dirty region bit-exactly
+        let target2 = ((66 * w + 70) * 4) as usize;
+        bgra[target2] = 99;
+        bgra[target2 + 1] = 88;
+        bgra[target2 + 2] = 77;
+        let hint = [DirtyRect { x: 64, y: 64, width: 64, height: 6 }];
+        let (pkt3, is_kf3) = enc
+            .encode_with_dirty_rects(&bgra, w, h, (w * 4) as usize, Some(&hint), false)
+            .unwrap()
+            .unwrap();
+        assert!(!is_kf3);
+        let u3 = dec.decode(&pkt3).unwrap();
+        assert_eq!(u3.dirty_rects.len(), 1);
+        assert_eq!(u3.dirty_rects[0].x, 64);
+        assert_eq!(u3.dirty_rects[0].y, 64);
+        assert_eq!(dec.rgba[target2], 77);
+        assert_eq!(dec.rgba[target2 + 1], 88);
+        assert_eq!(dec.rgba[target2 + 2], 99);
         dec.decode(&pkt2).unwrap();
         assert_eq!(&dec.rgba[target..target + 4], &[33, 22, 11, 255]);
+    }
+
+    #[test]
+    fn lossless_dirty_rect_scan_bench_and_colored_1px_table_bit_exact() {
+        use std::time::Instant;
+
+        // 2560x1440 synthetic screen with 1px colored table grid & colored small text strokes
+        let w = 2560u32;
+        let h = 1440u32;
+        let stride = (w * 4) as usize;
+        let mut bgra = vec![24u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                let (r, g, b) = if x % 32 == 0 {
+                    (255, 60, 60)
+                } else if y % 24 == 0 {
+                    (60, 220, 255)
+                } else if (y % 24 == 10 || y % 24 == 12) && (x & 1 == 0) {
+                    (255, 220, 40)
+                } else {
+                    (18, 22, 28)
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let mut enc_full = LosslessTileEncoder::new(1);
+        let mut enc_dirty = LosslessTileEncoder::new(1);
+        let mut dec = LosslessTileDecoder::new();
+
+        // Prime keyframe on both encoders and verify bit-exact 1px colored grid
+        let (kf, _) = enc_full.encode(&bgra, w, h, stride, true).unwrap().unwrap();
+        let _ = enc_dirty.encode(&bgra, w, h, stride, true).unwrap().unwrap();
+        let u0 = dec.decode(&kf).unwrap();
+        assert!(u0.is_full_frame);
+        let off_v = (1 * stride) + 32 * 4;
+        assert_eq!(&dec.rgba[off_v..off_v + 3], &[255, 60, 60]);
+        let off_h = (24 * stride) + 1 * 4;
+        assert_eq!(&dec.rgba[off_h..off_h + 3], &[60, 220, 255]);
+
+        // Mutate a 128x64 region (typing a line of colored code = ~0.2% of 2560x1440)
+        let dirty = [DirtyRect { x: 200, y: 200, width: 128, height: 64 }];
+        let mut full_us = 0u128;
+        let mut dirty_us = 0u128;
+        for iter in 0..10u8 {
+            for y in 200..264u32 {
+                for x in 200..328u32 {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    bgra[off] = iter.wrapping_mul(23);
+                    bgra[off + 1] = 200;
+                    bgra[off + 2] = 255u8.wrapping_sub(iter.wrapping_mul(17));
+                }
+            }
+            let t0 = Instant::now();
+            let (p_full, _) = enc_full.encode(&bgra, w, h, stride, false).unwrap().unwrap();
+            full_us += t0.elapsed().as_micros();
+
+            let t1 = Instant::now();
+            let (p_dirty, _) = enc_dirty
+                .encode_with_dirty_rects(&bgra, w, h, stride, Some(&dirty), false)
+                .unwrap()
+                .unwrap();
+            dirty_us += t1.elapsed().as_micros();
+
+            let u = dec.decode(&p_dirty).unwrap();
+            assert!(!u.is_full_frame);
+            assert!(u.dirty_rects.len() <= 6);
+            assert_eq!(p_full.len(), p_dirty.len());
+        }
+        eprintln!(
+            "[PHASE2_LOSSLESS_BENCH] 2560x1440 128x64-change avg: full_scan={:.2}ms dirty_rect={:.2}ms speedup={:.1}x",
+            full_us as f64 / 10_000.0,
+            dirty_us as f64 / 10_000.0,
+            (full_us as f64) / (dirty_us.max(1) as f64)
+        );
     }
 
     #[test]

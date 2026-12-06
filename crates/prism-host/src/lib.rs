@@ -599,6 +599,7 @@ async fn handle_client_session(
         let mut stats_window = Instant::now();
         let mut frames_in_window = 0u32;
         let mut bytes_in_window = 0usize;
+        let mut timed_frames_in_window = 0u32;
         let mut total_cap_us = 0u64;
         let mut total_enc_us = 0u64;
 
@@ -661,7 +662,7 @@ async fn handle_client_session(
                 cur_cfg = new_cfg;
                 target_fps = cur_cfg.target_fps.max(15).min(240);
                 if !test_pattern && cur_cfg.codec == prism_proto::VideoCodec::HevcHardware {
-                    dda_zero_copy = None;
+                    drop(dda_zero_copy.take());
                     fallback_pipeline = None;
                     dda_zero_copy = ZeroCopyDdaEncoder::try_spawn(
                         &cap_caps,
@@ -713,14 +714,11 @@ async fn handle_client_session(
                     continue;
                 }
 
-                let t0 = Instant::now();
                 match dda.recv_frame(Duration::from_millis(50)) {
                     Ok(Some(frame)) => {
-                        let enc_us = t0.elapsed().as_micros().min(30_000) as u64;
+                        // FFmpeg supplies packets without separate capture and encode timings.
                         frames_in_window += 1;
                         bytes_in_window += frame.data.len();
-                        total_cap_us += 500; // GPU zero-copy capture is ~0.5ms
-                        total_enc_us += enc_us;
                         if frame_tx.blocking_send(frame).is_err() {
                             return;
                         }
@@ -746,18 +744,20 @@ async fn handle_client_session(
                 if let Some((ref mut capturer, ref mut encoder)) = fallback_pipeline {
                     let cap_t0 = Instant::now();
                     let timeout_ms = frame_interval.as_millis().clamp(4, 33) as u32;
-                    let (cap_w, cap_h) = match capturer.capture_into(timeout_ms, &mut frame_buf) {
-                        Ok(Some(dims)) => dims,
-                        Ok(None) => continue,
-                        Err(e) => {
-                            warn!(error = %e, "Screen capture error");
-                            std::thread::sleep(Duration::from_millis(50));
-                            continue;
-                        }
-                    };
+                    let (cap_w, cap_h, dirty_rects) =
+                        match capturer.capture_into_with_dirty(timeout_ms, &mut frame_buf) {
+                            Ok(Some(res)) => res,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                warn!(error = %e, "Screen capture error");
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        };
                     let cap_us = cap_t0.elapsed().as_micros() as u64;
 
-                    if (cap_w, cap_h) != last_dims {
+                    let dims_changed = (cap_w, cap_h) != last_dims;
+                    if dims_changed {
                         last_dims = (cap_w, cap_h);
                         let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
                             width: cap_w,
@@ -767,16 +767,24 @@ async fn handle_client_session(
                         });
                     }
 
-                    let force_kf = cap_kf.swap(false, Ordering::AcqRel);
+                    let force_kf = cap_kf.swap(false, Ordering::AcqRel) || dims_changed;
                     let enc_t0 = Instant::now();
-                    match encoder.encode_bgra(&frame_buf, cap_w, cap_h, force_kf) {
+                    match encoder.encode_bgra_with_dirty(
+                        &frame_buf,
+                        cap_w,
+                        cap_h,
+                        dirty_rects.as_deref(),
+                        force_kf,
+                    ) {
                         Ok(encoded_list) => {
-                            let enc_us = enc_t0.elapsed().as_micros() as u64;
+                            if !encoded_list.is_empty() {
+                                timed_frames_in_window += 1;
+                                total_cap_us += cap_us;
+                                total_enc_us += enc_t0.elapsed().as_micros() as u64;
+                            }
                             for frame in encoded_list {
                                 frames_in_window += 1;
                                 bytes_in_window += frame.data.len();
-                                total_cap_us += cap_us;
-                                total_enc_us += enc_us;
                                 if frame_tx.blocking_send(frame).is_err() {
                                     return;
                                 }
@@ -799,16 +807,9 @@ async fn handle_client_session(
                 let secs = stats_window.elapsed().as_secs_f32().max(0.001);
                 let fps = frames_in_window as f32 / secs;
                 let bitrate_kbps = ((bytes_in_window as f64 * 8.0) / 1000.0 / secs as f64) as u32;
-                let avg_cap = if frames_in_window > 0 {
-                    (total_cap_us / frames_in_window as u64) as u32
-                } else {
-                    0
-                };
-                let avg_enc = if frames_in_window > 0 {
-                    (total_enc_us / frames_in_window as u64) as u32
-                } else {
-                    0
-                };
+                let sample_count = u64::from(timed_frames_in_window);
+                let avg_cap = total_cap_us.checked_div(sample_count).unwrap_or(0) as u32;
+                let avg_enc = total_enc_us.checked_div(sample_count).unwrap_or(0) as u32;
                 let _ = cap_ctrl_tx.send(ControlMessage::HostStats {
                     capture_us: avg_cap,
                     encode_us: avg_enc,
@@ -819,13 +820,14 @@ async fn handle_client_session(
                 stats_window = Instant::now();
                 frames_in_window = 0;
                 bytes_in_window = 0;
+                timed_frames_in_window = 0;
                 total_cap_us = 0;
                 total_enc_us = 0;
             }
         }
     });
 
-    // Single persistent strictly-ordered QUIC video stream + Smart ABR & WAN audio auto-switching
+    // Single persistent strictly-ordered QUIC video stream + Smart WAN ABR & stale-video keyframe recovery
     let conn_video = conn.clone();
     let abr_pending_cfg = pending_config.clone();
     let abr_user_cfg = user_target_config.clone();
@@ -839,18 +841,61 @@ async fn handle_client_session(
                 return;
             }
         };
-        let mut cur_abr_kbps = abr_user_cfg.lock().bitrate_kbps.max(3_000);
-        let mut last_abr_adjust = Instant::now();
-        let mut healthy_since = Instant::now();
-        let mut slow_sends_in_window = 0u32;
+        let initial_max = abr_user_cfg.lock().bitrate_kbps.max(3_000);
+        let mut abr = WanAbrController::new(initial_max);
+        let mut backlog_events_in_window = 0u32;
+        let mut bytes_sent_in_window = 0u64;
         let mut window_start = Instant::now();
+        let mut prev_stats = conn_video.stats();
+        let mut awaiting_keyframe = false;
 
         while let Some(frame) = frame_rx.recv().await {
-            let send_t0 = Instant::now();
-            if let Err(e) = write_video_stream_frame(&mut video_uni, &frame).await {
-                warn!(error = %e, "Failed to send video frame");
-                break;
+            // If we just reset a stale/congested video stream, skip dependent P-frames
+            // until the next independent keyframe arrives on a fresh stream.
+            if awaiting_keyframe {
+                if !frame.is_keyframe {
+                    continue;
+                }
+                match open_video_stream(&conn_video).await {
+                    Ok(fresh) => {
+                        video_uni = fresh;
+                        awaiting_keyframe = false;
+                        info!(frame_id = frame.frame_id, "Recovered stale video on fresh stream with independent keyframe");
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to open recovery video stream");
+                        break;
+                    }
+                }
             }
+
+            let frame_bytes = frame.data.len() as u64;
+            let send_t0 = Instant::now();
+            match tokio::time::timeout(
+                Duration::from_millis(260),
+                write_video_stream_frame(&mut video_uni, &frame),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    bytes_sent_in_window += frame_bytes;
+                }
+                Ok(Err(e)) => {
+                    warn!(error = %e, "Failed to send video frame");
+                    break;
+                }
+                Err(_) => {
+                    // Video stream stalled under severe WAN loss/congestion: reset expired stream
+                    // and recover cleanly from the next independent keyframe without blocking control/input!
+                    warn!(frame_id = frame.frame_id, "Video frame send timed out; resetting stale stream for keyframe recovery");
+                    let _ = video_uni.reset(1u32.into());
+                    awaiting_keyframe = true;
+                    backlog_events_in_window += 2;
+                    abr_kf.store(true, Ordering::Release);
+                    continue;
+                }
+            }
+
             let send_ms = send_t0.elapsed().as_millis() as u32;
             let rtt_ms = conn_video.rtt().as_millis() as u32;
 
@@ -861,48 +906,59 @@ async fn handle_client_session(
                 abr_low_bw_audio.store(false, Ordering::Relaxed);
             }
 
-            if send_ms > 38 {
-                slow_sends_in_window += 1;
+            if send_ms > 35 {
+                backlog_events_in_window += 1;
             }
+
             if window_start.elapsed() >= Duration::from_secs(2) {
+                let secs = window_start.elapsed().as_secs_f64().max(0.1);
+                let goodput_kbps = ((bytes_sent_in_window as f64 * 8.0) / 1000.0 / secs) as u32;
+
+                let cur_stats = conn_video.stats();
+                let delta_sent = cur_stats
+                    .path
+                    .sent_packets
+                    .saturating_sub(prev_stats.path.sent_packets);
+                let delta_lost = cur_stats
+                    .path
+                    .lost_packets
+                    .saturating_sub(prev_stats.path.lost_packets);
+                let loss_rate = if delta_sent > 0 {
+                    (delta_lost as f32) / (delta_sent as f32)
+                } else {
+                    0.0
+                };
+                prev_stats = cur_stats;
+
                 let user_cfg = *abr_user_cfg.lock();
-                let max_kbps = user_cfg.bitrate_kbps.max(3_000);
-                let min_kbps = 3_000u32.min(max_kbps);
-                if cur_abr_kbps > max_kbps {
-                    cur_abr_kbps = max_kbps;
-                }
+                abr.set_max_bitrate(user_cfg.bitrate_kbps.max(3_000));
 
-                let congested = rtt_ms >= 85 || slow_sends_in_window >= 3;
-                if congested {
-                    healthy_since = Instant::now();
-                    if last_abr_adjust.elapsed() >= Duration::from_secs(4) && cur_abr_kbps > min_kbps {
-                        let next_kbps = ((cur_abr_kbps as f32) * 0.72) as u32;
-                        cur_abr_kbps = next_kbps.max(min_kbps);
-                        let mut adapted = user_cfg;
-                        adapted.bitrate_kbps = cur_abr_kbps;
-                        *abr_pending_cfg.lock() = Some(adapted);
+                let sample = AbrSample {
+                    rtt_ms,
+                    loss_rate,
+                    goodput_kbps,
+                    send_backlog_events: backlog_events_in_window,
+                };
+                if let Some((new_kbps, request_kf)) = abr.update(sample) {
+                    let mut adapted = user_cfg;
+                    adapted.bitrate_kbps = new_kbps;
+                    *abr_pending_cfg.lock() = Some(adapted);
+                    if request_kf {
                         abr_kf.store(true, Ordering::Release);
-                        last_abr_adjust = Instant::now();
-                        info!(rtt_ms, slow_sends_in_window, new_kbps = cur_abr_kbps, "ABR stepped down bitrate for weak network");
                     }
-                } else if rtt_ms <= 50
-                    && slow_sends_in_window == 0
-                    && cur_abr_kbps < max_kbps
-                    && healthy_since.elapsed() >= Duration::from_secs(8)
-                    && last_abr_adjust.elapsed() >= Duration::from_secs(5)
-                {
-                    let next_kbps = (((cur_abr_kbps as f32) * 1.25) as u32).min(max_kbps);
-                    if next_kbps > cur_abr_kbps + 500 {
-                        cur_abr_kbps = next_kbps;
-                        let mut adapted = user_cfg;
-                        adapted.bitrate_kbps = cur_abr_kbps;
-                        *abr_pending_cfg.lock() = Some(adapted);
-                        last_abr_adjust = Instant::now();
-                        info!(rtt_ms, new_kbps = cur_abr_kbps, "ABR stepped up bitrate on healthy network");
-                    }
+                    info!(
+                        rtt_ms,
+                        baseline_rtt_ms = abr.baseline_rtt_ms,
+                        loss_pct = loss_rate * 100.0,
+                        goodput_kbps,
+                        backlog = backlog_events_in_window,
+                        new_kbps,
+                        "WAN ABR adjusted target bitrate"
+                    );
                 }
 
-                slow_sends_in_window = 0;
+                backlog_events_in_window = 0;
+                bytes_sent_in_window = 0;
                 window_start = Instant::now();
             }
         }
@@ -1213,4 +1269,191 @@ fn fnv1a_bytes(data: &[u8]) -> u64 {
         i += step;
     }
     h ^ (data.len() as u64)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AbrSample {
+    rtt_ms: u32,
+    loss_rate: f32,
+    goodput_kbps: u32,
+    send_backlog_events: u32,
+}
+
+/// Congestion-aware WAN bitrate controller that distinguishes fixed high RTT (ample bandwidth)
+/// from genuine queueing/packet-loss congestion using RTT delta vs baseline, loss rate,
+/// send backlog, and effective goodput.
+struct WanAbrController {
+    cur_bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
+    min_bitrate_kbps: u32,
+    baseline_rtt_ms: f32,
+    baseline_initialized: bool,
+    healthy_windows: u32,
+    cooldown_windows: u32,
+}
+
+impl WanAbrController {
+    fn new(max_bitrate_kbps: u32) -> Self {
+        let max_kbps = max_bitrate_kbps.max(2_000);
+        Self {
+            cur_bitrate_kbps: max_kbps,
+            max_bitrate_kbps: max_kbps,
+            min_bitrate_kbps: 2_000u32.min(max_kbps),
+            baseline_rtt_ms: 0.0,
+            baseline_initialized: false,
+            healthy_windows: 0,
+            cooldown_windows: 0,
+        }
+    }
+
+    fn set_max_bitrate(&mut self, max_bitrate_kbps: u32) {
+        self.max_bitrate_kbps = max_bitrate_kbps.max(2_000);
+        self.min_bitrate_kbps = 2_000u32.min(self.max_bitrate_kbps);
+        if self.cur_bitrate_kbps > self.max_bitrate_kbps {
+            self.cur_bitrate_kbps = self.max_bitrate_kbps;
+        }
+    }
+
+    /// Evaluate one 2-second window. Returns `Some((new_bitrate_kbps, request_keyframe))` on change.
+    fn update(&mut self, s: AbrSample) -> Option<(u32, bool)> {
+        let rtt = s.rtt_ms as f32;
+        if !self.baseline_initialized {
+            self.baseline_rtt_ms = rtt;
+            self.baseline_initialized = true;
+        } else if rtt < self.baseline_rtt_ms {
+            self.baseline_rtt_ms = rtt;
+        } else if s.send_backlog_events == 0 && s.loss_rate < 0.005 {
+            // Very slow upward drift so route changes don't permanently pin an old low baseline
+            self.baseline_rtt_ms = self.baseline_rtt_ms * 0.97 + rtt * 0.03;
+        }
+
+        let rtt_delta_ms = (rtt - self.baseline_rtt_ms).max(0.0);
+        let goodput_constrained = s.send_backlog_events >= 1
+            && s.goodput_kbps > 0
+            && s.goodput_kbps < (self.cur_bitrate_kbps.saturating_mul(65) / 100);
+        let congested = s.loss_rate >= 0.02
+            || s.send_backlog_events >= 2
+            || rtt_delta_ms >= 35.0
+            || goodput_constrained;
+
+        if self.cooldown_windows > 0 {
+            self.cooldown_windows -= 1;
+        }
+
+        if congested {
+            self.healthy_windows = 0;
+            if self.cooldown_windows == 0 && self.cur_bitrate_kbps > self.min_bitrate_kbps {
+                let mut next = ((self.cur_bitrate_kbps as f32) * 0.72) as u32;
+                if goodput_constrained {
+                    let cap = ((s.goodput_kbps as f32) * 0.90) as u32;
+                    next = next.min(cap.max(self.min_bitrate_kbps));
+                }
+                next = next.max(self.min_bitrate_kbps);
+                if next < self.cur_bitrate_kbps {
+                    self.cur_bitrate_kbps = next;
+                    self.cooldown_windows = 2; // 4s cooldown between step-downs
+                    return Some((self.cur_bitrate_kbps, true));
+                }
+            }
+            return None;
+        }
+
+        // Healthy window (even on a fixed 120ms RTT link, as long as delta RTT <= 12ms and no loss/backlog!)
+        if s.loss_rate < 0.005 && rtt_delta_ms <= 12.0 && s.send_backlog_events == 0 {
+            self.healthy_windows += 1;
+            if self.cur_bitrate_kbps < self.max_bitrate_kbps
+                && self.healthy_windows >= 3
+                && self.cooldown_windows == 0
+            {
+                let next = (((self.cur_bitrate_kbps as f32) * 1.20) as u32).min(self.max_bitrate_kbps);
+                if next > self.cur_bitrate_kbps + 400 || next == self.max_bitrate_kbps {
+                    self.cur_bitrate_kbps = next;
+                    self.cooldown_windows = 2;
+                    return Some((self.cur_bitrate_kbps, false));
+                }
+            }
+        } else {
+            self.healthy_windows = 0;
+        }
+
+        None
+    }
+}
+
+#[cfg(test)]
+mod abr_tests {
+    use super::*;
+
+    #[test]
+    fn abr_keeps_full_bitrate_on_fixed_high_rtt_with_ample_bandwidth() {
+        let mut abr = WanAbrController::new(15_000);
+        // Fixed 120ms WAN RTT, 0% packet loss, 0 backlog, full 15 Mbps goodput
+        for _ in 0..10 {
+            let adj = abr.update(AbrSample {
+                rtt_ms: 120,
+                loss_rate: 0.0,
+                goodput_kbps: 14_500,
+                send_backlog_events: 0,
+            });
+            assert!(adj.is_none(), "fixed high RTT with ample bandwidth must NOT step down");
+            assert_eq!(abr.cur_bitrate_kbps, 15_000);
+        }
+
+        // Even if starting from a stepped-down bitrate, fixed 120ms healthy link must ramp back up!
+        abr.cur_bitrate_kbps = 8_000;
+        let mut ramped = false;
+        for _ in 0..15 {
+            if let Some((new_kbps, kf)) = abr.update(AbrSample {
+                rtt_ms: 120,
+                loss_rate: 0.0,
+                goodput_kbps: 8_000,
+                send_backlog_events: 0,
+            }) {
+                assert!(!kf);
+                assert!(new_kbps > 8_000);
+                ramped = true;
+            }
+        }
+        assert!(ramped, "fixed high RTT healthy link must recover bitrate");
+        assert_eq!(abr.cur_bitrate_kbps, 15_000);
+    }
+
+    #[test]
+    fn abr_steps_down_on_constrained_bandwidth_and_packet_loss_then_recovers() {
+        let mut abr = WanAbrController::new(15_000);
+        // Establish 40ms baseline RTT
+        assert!(abr
+            .update(AbrSample {
+                rtt_ms: 40,
+                loss_rate: 0.0,
+                goodput_kbps: 14_000,
+                send_backlog_events: 0,
+            })
+            .is_none());
+
+        // Bandwidth tightens to 5 Mbps with 5% packet loss, backlog, and +50ms queueing delay
+        let step1 = abr.update(AbrSample {
+            rtt_ms: 90,
+            loss_rate: 0.05,
+            goodput_kbps: 5_000,
+            send_backlog_events: 3,
+        });
+        let (kbps1, req_kf) = step1.expect("must step down on loss + constrained goodput");
+        assert!(req_kf, "step-down should request fresh keyframe");
+        assert!(kbps1 <= 5_000, "should cap near constrained goodput, got {kbps1}");
+
+        // Network recovers: 40ms RTT, 0% loss, 0 backlog -> ramps back up toward 15 Mbps
+        let mut recovered = kbps1;
+        for _ in 0..25 {
+            if let Some((new_kbps, _)) = abr.update(AbrSample {
+                rtt_ms: 40,
+                loss_rate: 0.0,
+                goodput_kbps: recovered,
+                send_backlog_events: 0,
+            }) {
+                recovered = new_kbps;
+            }
+        }
+        assert!(recovered > kbps1 + 3_000, "bitrate should recover once congestion clears");
+    }
 }

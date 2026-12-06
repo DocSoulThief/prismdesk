@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use prism_proto::{EncodedFrame, LosslessTileDecoder, VideoCodec};
+use prism_proto::{DirtyRect, EncodedFrame, LosslessTileDecoder, VideoCodec};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -19,10 +19,12 @@ pub enum DecodedFrame {
         v: Vec<u8>,
     },
     /// Bit-exact RGBA8 framebuffer from pure-Rust Lossless RGB Tile decoder.
+    /// `dirty_rects = None` means upload full texture; `Some(rects)` uploads only changed sub-regions.
     Rgba8 {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        dirty_rects: Option<Vec<DirtyRect>>,
     },
     /// Native BGRA8 framebuffer directly from Apple VideoToolbox (zero CPU swizzle!).
     #[allow(dead_code)]
@@ -109,13 +111,9 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 
 pub type FrameCallback = Arc<dyn Fn(DecodedFrame) + Send + Sync>;
 
-/// Stateful client-side video decoder supporting:
-/// 1. Pure-Rust 100% Lossless RGB Tiles
-/// 2. Native Apple VideoToolbox hardware decoder on macOS (ZERO FFmpeg needed!)
-/// 3. NVIDIA CUVID (`hevc_cuvid`) / FFmpeg slice-threaded zero-queue pipe decoder on Windows/Linux
+/// Client-side decoder for lossless tiles, native macOS VideoToolbox, and FFmpeg.
 pub struct VideoDecoderEngine {
     ffmpeg_path: Option<PathBuf>,
-    has_hevc_cuvid: bool,
     on_frame: FrameCallback,
     tile_decoder: LosslessTileDecoder,
     #[cfg(target_os = "macos")]
@@ -129,18 +127,8 @@ pub struct VideoDecoderEngine {
 
 impl VideoDecoderEngine {
     pub fn new(on_frame: FrameCallback) -> Self {
-        let ffmpeg_path = find_ffmpeg();
-        let has_hevc_cuvid = if cfg!(windows) {
-            ffmpeg_path.as_ref().map(probe_hevc_cuvid).unwrap_or(false)
-        } else {
-            false
-        };
-        if has_hevc_cuvid {
-            info!("Detected NVIDIA RTX hevc_cuvid hardware decoder for ultra-low-latency playback");
-        }
         Self {
-            ffmpeg_path,
-            has_hevc_cuvid,
+            ffmpeg_path: find_ffmpeg(),
             on_frame,
             tile_decoder: LosslessTileDecoder::new(),
             #[cfg(target_os = "macos")]
@@ -163,12 +151,20 @@ impl VideoDecoderEngine {
                     self.vt_decoder = None;
                 }
                 self.active_codec = Some(VideoCodec::LosslessRgbTile);
-                let (w, h) = self.tile_decoder.decode(&frame.data)?;
+                let prev_dims = self.active_dims;
+                let update = self.tile_decoder.decode(&frame.data)?;
+                let (w, h) = (update.width, update.height);
                 self.active_dims = (w, h);
+                let dirty_rects = if frame.is_keyframe || update.is_full_frame || prev_dims != (w, h) {
+                    None
+                } else {
+                    Some(update.dirty_rects)
+                };
                 (self.on_frame)(DecodedFrame::Rgba8 {
                     width: w,
                     height: h,
                     rgba: self.tile_decoder.rgba.clone(),
+                    dirty_rects,
                 });
                 Ok(())
             }
@@ -211,18 +207,13 @@ impl VideoDecoderEngine {
 
                 if need_respawn {
                     let ff = self.ffmpeg_path.as_ref().ok_or_else(|| {
-                        anyhow!(
-                            "未找到 ffmpeg；请切换「HEVC 极速硬解 (Mac 免FFmpeg)」或「Lossless RGB (100%无损)」模式"
-                        )
+                        anyhow!("当前编码需要 FFmpeg。可切换到 Lossless RGB 模式")
                     })?;
-                    let use_cuvid =
-                        self.has_hevc_cuvid && frame.codec == VideoCodec::HevcHardware;
                     self.pipe = Some(FfmpegPipeDecoder::spawn(
                         ff,
                         frame.codec,
                         frame.width,
                         frame.height,
-                        use_cuvid,
                         self.on_frame.clone(),
                     )?);
                     self.active_codec = Some(frame.codec);
@@ -238,22 +229,6 @@ impl VideoDecoderEngine {
     }
 }
 
-fn probe_hevc_cuvid(ffmpeg: &PathBuf) -> bool {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-decoders"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    match cmd.output() {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).contains("hevc_cuvid")
-        }
-        _ => false,
-    }
-}
-
 struct FfmpegPipeDecoder {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -266,7 +241,6 @@ impl FfmpegPipeDecoder {
         codec: VideoCodec,
         width: u32,
         height: u32,
-        use_cuvid: bool,
         on_frame: FrameCallback,
     ) -> Result<Self> {
         let in_fmt = match codec {
@@ -276,25 +250,30 @@ impl FfmpegPipeDecoder {
         };
 
         let mut cmd = Command::new(ffmpeg);
+        // Codec is known and a static desktop may only send one small keyframe.
+        // Retain that packet and keep format probing at its minimum.
         cmd.args([
             "-hide_banner",
             "-loglevel",
             "warning",
             "-fflags",
-            "nobuffer+discardcorrupt",
+            "discardcorrupt",
             "-flags",
             "low_delay",
             "-probesize",
-            "131072",
+            "32",
             "-analyzeduration",
+            "1",
+            "-fpsprobesize",
             "0",
         ]);
-        if use_cuvid {
-            // NVIDIA RTX hardware NVDEC (~1ms decode latency, zero CPU load!)
-            cmd.args(["-c:v", "hevc_cuvid", "-surfaces", "4"]);
-        } else {
-            cmd.args(["-thread_type", "slice", "-threads", "8"]);
+        let auto_hwaccel = cfg!(windows) && codec == VideoCodec::HevcHardware;
+        if auto_hwaccel {
+            // Let the native HEVC decoder select an accelerator. The separate
+            // CUVID decoder can hold the only keyframe of a static desktop.
+            cmd.args(["-hwaccel", "auto"]);
         }
+        cmd.args(["-thread_type", "slice", "-threads", "8"]);
         cmd.args([
             "-f",
             in_fmt,
@@ -302,6 +281,11 @@ impl FfmpegPipeDecoder {
             "pipe:0",
             "-vf",
             "scale=out_range=full:out_color_matrix=bt709,format=yuv444p",
+            // Frame-threaded rawvideo output queues up a lone desktop frame.
+            "-threads:v",
+            "1",
+            "-flush_packets",
+            "1",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -357,7 +341,7 @@ impl FfmpegPipeDecoder {
             }
         });
 
-        info!(?codec, width, height, use_cuvid, "FFmpeg zero-queue decoder started");
+        info!(?codec, width, height, auto_hwaccel, "FFmpeg video decoder started");
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -390,5 +374,65 @@ impl Drop for FfmpegPipeDecoder {
         self.stdin.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn ffmpeg_decodes_one_static_hevc_keyframe_without_eof() -> Result<()> {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            return Ok(());
+        };
+        let encoders = Command::new(&ffmpeg).args(["-hide_banner", "-encoders"]).output()?;
+        if !String::from_utf8_lossy(&encoders.stdout).contains("libx265") {
+            return Ok(());
+        }
+
+        let encoded = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:r=60",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x265-params",
+                "aud=1:repeat-headers=1:info=0:pools=1",
+                "-f",
+                "hevc",
+                "pipe:1",
+            ])
+            .output()?;
+        assert!(encoded.status.success(), "{}", String::from_utf8_lossy(&encoded.stderr));
+        assert!(!encoded.stdout.is_empty() && encoded.stdout.len() < 4096);
+
+        let (tx, rx) = mpsc::channel();
+        let mut decoder = FfmpegPipeDecoder::spawn(
+            &ffmpeg,
+            VideoCodec::Hevc444,
+            64,
+            64,
+            Arc::new(move |frame| {
+                let _ = tx.send(frame);
+            }),
+        )?;
+        decoder.push_packet(&encoded.stdout)?;
+        let frame = rx.recv_timeout(Duration::from_secs(3))?;
+        assert!(matches!(frame, DecodedFrame::Yuv444 { width: 64, height: 64, .. }));
+        Ok(())
     }
 }
