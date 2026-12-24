@@ -6,6 +6,31 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use std::sync::Arc;
 use std::time::Duration;
 
+// Only send new control variants after both peers negotiate their version.
+const ADAPTIVE_PROTOCOL: &[u8] = b"prismdesk-v3";
+const DISPLAY_PROTOCOL: &[u8] = b"prismdesk-v2";
+const LEGACY_PROTOCOL: &[u8] = b"prismdesk-v1";
+
+fn protocols() -> Vec<Vec<u8>> {
+    [ADAPTIVE_PROTOCOL, DISPLAY_PROTOCOL, LEGACY_PROTOCOL]
+        .map(<[u8]>::to_vec)
+        .into()
+}
+
+fn protocol(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol)
+}
+
+pub fn supports_display_modes(conn: &quinn::Connection) -> bool {
+    matches!(protocol(conn).as_deref(), Some(ADAPTIVE_PROTOCOL | DISPLAY_PROTOCOL))
+}
+
+pub fn supports_adaptive_refresh(conn: &quinn::Connection) -> bool {
+    protocol(conn).as_deref() == Some(ADAPTIVE_PROTOCOL)
+}
+
 /// Build a QUIC TransportConfig tuned for ultra-low-latency high-bitrate video streaming.
 /// Uses BBR congestion control and tight flow-control windows so Wi-Fi jitter can NEVER
 /// build up > 1–2 frames of stale bufferbloat inside QUIC's send/receive queues.
@@ -42,7 +67,7 @@ pub fn build_server_config() -> anyhow::Result<ServerConfig> {
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()
     .with_single_cert(vec![cert_der], key_der)?;
-    crypto.alpn_protocols = vec![b"prismdesk-v1".to_vec()];
+    crypto.alpn_protocols = protocols();
 
     let mut server_config = ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(crypto)?,
@@ -61,7 +86,7 @@ pub fn build_client_config() -> anyhow::Result<ClientConfig> {
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AcceptEphemeralPeerCert))
     .with_no_client_auth();
-    crypto.alpn_protocols = vec![b"prismdesk-v1".to_vec()];
+    crypto.alpn_protocols = protocols();
 
     let mut client_config = ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,

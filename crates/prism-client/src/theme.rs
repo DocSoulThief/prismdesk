@@ -3,25 +3,26 @@
 use crate::icons;
 use egui::{Color32, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
 
-pub const BG_CANVAS: Color32 = Color32::from_rgb(9, 11, 16);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(12, 15, 22);
-pub const BG_CARD: Color32 = Color32::from_rgb(16, 20, 30);
-pub const BG_CARD_ELEVATED: Color32 = Color32::from_rgb(23, 29, 43);
-pub const BG_INPUT: Color32 = Color32::from_rgb(10, 13, 20);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(32, 40, 56);
-pub const BORDER_HIGHLIGHT: Color32 = Color32::from_rgb(56, 70, 98);
+// UU Remote inspired clean charcoal-slate + emerald-teal design tokens
+pub const BG_CANVAS: Color32 = Color32::from_rgb(18, 19, 22);
+pub const BG_SIDEBAR: Color32 = Color32::from_rgb(24, 25, 29);
+pub const BG_CARD: Color32 = Color32::from_rgb(30, 32, 38);
+pub const BG_CARD_ELEVATED: Color32 = Color32::from_rgb(38, 41, 49);
+pub const BG_INPUT: Color32 = Color32::from_rgb(20, 22, 26);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(44, 47, 58);
+pub const BORDER_HIGHLIGHT: Color32 = Color32::from_rgb(68, 74, 90);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 247, 254);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 188);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(94, 108, 134);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 245, 249);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 160, 174);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(104, 110, 124);
 
-pub const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246);
-pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(79, 70, 229);
+pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0, 200, 130);
+pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(0, 168, 112);
 pub const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
-pub const ACCENT_EMERALD_BG: Color32 = Color32::from_rgba_premultiplied(12, 48, 36, 220);
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(0, 214, 143);
+pub const ACCENT_EMERALD_BG: Color32 = Color32::from_rgba_premultiplied(12, 46, 35, 220);
 pub const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-pub const ACCENT_RED: Color32 = Color32::from_rgb(248, 113, 113);
+pub const ACCENT_RED: Color32 = Color32::from_rgb(240, 86, 86);
 
 pub fn apply_prism_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -58,47 +59,35 @@ pub fn apply_prism_theme(ctx: &egui::Context) {
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     v.widgets.inactive.rounding = egui::Rounding::same(9.0);
 
-    v.widgets.hovered.bg_fill = Color32::from_rgb(31, 40, 60);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(31, 40, 60);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(46, 50, 60);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 50, 60);
     v.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HIGHLIGHT);
     v.widgets.hovered.rounding = egui::Rounding::same(9.0);
 
-    v.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(37, 99, 235);
+    v.widgets.active.bg_fill = Color32::from_rgb(0, 178, 118);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(0, 178, 118);
     v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_EMERALD);
     v.widgets.active.rounding = egui::Rounding::same(9.0);
 
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(59, 130, 246, 75);
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0, 200, 130, 58);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT_EMERALD);
 
     style.visuals = v;
     ctx.set_style(style);
 }
 
-/// Paint subtle atmospheric top ambient mesh glow across the main canvas.
+/// Clean UU Remote style flat charcoal canvas with ultra-subtle top luminance.
 pub fn paint_canvas_ambient_bg(painter: &egui::Painter, rect: Rect) {
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), Color32::from_rgb(13, 21, 36));
-    mesh.colored_vertex(rect.right_top(), Color32::from_rgb(15, 18, 32));
+    mesh.colored_vertex(rect.left_top(), Color32::from_rgb(22, 24, 29));
+    mesh.colored_vertex(rect.right_top(), Color32::from_rgb(22, 24, 29));
     mesh.colored_vertex(rect.right_bottom(), BG_CANVAS);
     mesh.colored_vertex(rect.left_bottom(), BG_CANVAS);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(egui::Shape::mesh(mesh));
-
-    // Soft dual aurora glow behind top header
-    painter.circle_filled(
-        Pos2::new(rect.left() + rect.width() * 0.22, rect.top() - 45.0),
-        260.0,
-        Color32::from_rgba_unmultiplied(37, 99, 235, 18),
-    );
-    painter.circle_filled(
-        Pos2::new(rect.right() - rect.width() * 0.18, rect.top() - 25.0),
-        220.0,
-        Color32::from_rgba_unmultiplied(16, 185, 129, 12),
-    );
 }
 
 /// Paint a smooth dark vignette scrim over a real desktop screenshot poster so top/bottom badges pop.
@@ -177,11 +166,11 @@ pub fn gradient_cta_button(ui: &mut Ui, label: &str, size: Vec2, with_bolt: bool
     let painter = ui.painter();
 
     let (c_left, c_right) = if !enabled {
-        (Color32::from_rgb(34, 42, 60), Color32::from_rgb(34, 42, 60))
+        (Color32::from_rgb(44, 48, 58), Color32::from_rgb(44, 48, 58))
     } else if resp.is_pointer_button_down_on() {
-        (Color32::from_rgb(29, 78, 216), Color32::from_rgb(67, 56, 202))
+        (Color32::from_rgb(0, 158, 104), Color32::from_rgb(0, 140, 92))
     } else if resp.hovered() {
-        (Color32::from_rgb(66, 153, 255), Color32::from_rgb(108, 102, 248))
+        (Color32::from_rgb(16, 224, 150), Color32::from_rgb(0, 196, 128))
     } else {
         (ACCENT_BLUE, ACCENT_INDIGO)
     };
@@ -189,9 +178,9 @@ pub fn gradient_cta_button(ui: &mut Ui, label: &str, size: Vec2, with_bolt: bool
     // Subtle outer glow on hover
     if enabled && resp.hovered() {
         painter.rect_filled(
-            rect.expand(2.5),
-            12.0,
-            Color32::from_rgba_unmultiplied(59, 130, 246, 42),
+            rect.expand(2.0),
+            11.0,
+            Color32::from_rgba_unmultiplied(0, 214, 143, 36),
         );
     }
 

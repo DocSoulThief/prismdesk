@@ -2,7 +2,7 @@
 //! and elevated Windows startup service helper.
 
 use anyhow::Result;
-use prism_proto::MonitorInfo;
+use prism_proto::{DisplayMode, DisplayModes, MonitorInfo};
 
 /// Enumerate active desktop monitors (including virtual displays such as IddCx / GameViewer).
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
@@ -73,11 +73,87 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     }
 }
 
-/// Manages temporary adaptive resolution changes and physical monitor privacy curtain,
-/// automatically restoring the host's original display state when dropped!
+pub fn display_modes(monitor_index: u32, can_change: bool) -> DisplayModes {
+    #[cfg(windows)]
+    {
+        if let Some(options) = win_impl::available_modes(monitor_index, can_change) {
+            return options;
+        }
+        DisplayModes {
+            monitor_index,
+            current: None,
+            supported: Vec::new(),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_vdisplay_modes(monitor_index, can_change)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = can_change;
+        DisplayModes {
+            monitor_index,
+            current: None,
+            supported: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_vdisplay_modes(monitor_index: u32, can_change: bool) -> DisplayModes {
+    let monitors = enumerate_monitors();
+    let current = monitors
+        .iter()
+        .find(|m| m.index == monitor_index)
+        .or_else(|| monitors.first())
+        .map(|m| DisplayMode {
+            width: m.width,
+            height: m.height,
+            refresh_hz: 60,
+        });
+    if !can_change {
+        return DisplayModes {
+            monitor_index,
+            current,
+            supported: Vec::new(),
+        };
+    }
+    let mut supported = vec![
+        DisplayMode { width: 2560, height: 1440, refresh_hz: 120 },
+        DisplayMode { width: 2560, height: 1440, refresh_hz: 60 },
+        DisplayMode { width: 1920, height: 1080, refresh_hz: 120 },
+        DisplayMode { width: 1920, height: 1080, refresh_hz: 60 },
+    ];
+    if let Some(cur) = current {
+        if !supported.contains(&cur) {
+            supported.push(cur);
+        }
+    }
+    DisplayModes {
+        monitor_index,
+        current,
+        supported,
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn prism_mac_vdisplay_create(
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        out_display_id: *mut u32,
+    ) -> i32;
+    fn prism_mac_vdisplay_destroy();
+}
+
+/// Restore each display to its original mode when the session ends.
 pub struct DisplaySessionGuard {
     #[cfg(windows)]
-    changed_device: Option<Vec<u16>>,
+    modes: win_impl::SessionModes,
+    #[cfg(target_os = "macos")]
+    virtual_monitor_index: Option<u32>,
     privacy_active: bool,
 }
 
@@ -85,8 +161,21 @@ impl DisplaySessionGuard {
     pub fn new() -> Self {
         Self {
             #[cfg(windows)]
-            changed_device: None,
+            modes: win_impl::SessionModes::default(),
+            #[cfg(target_os = "macos")]
+            virtual_monitor_index: None,
             privacy_active: false,
+        }
+    }
+
+    pub fn active_monitor_override(&self) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        {
+            self.virtual_monitor_index
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 
@@ -96,30 +185,54 @@ impl DisplaySessionGuard {
         width: u32,
         height: u32,
         refresh_hz: u32,
-    ) -> Result<()> {
+    ) -> Result<DisplayMode> {
         #[cfg(windows)]
         {
-            if width == 0 || height == 0 {
-                self.restore_display_mode();
-                return Ok(());
-            }
-            let dev = win_impl::set_display_mode(monitor_index, width, height, refresh_hz)?;
-            self.changed_device = Some(dev);
-            Ok(())
+            self.modes.set(
+                monitor_index,
+                DisplayMode {
+                    width,
+                    height,
+                    refresh_hz,
+                },
+            )
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let _ = monitor_index;
+            if width == 0 && height == 0 {
+                unsafe { prism_mac_vdisplay_destroy() };
+                self.virtual_monitor_index = None;
+                let primary = enumerate_monitors().into_iter().next().unwrap_or(MonitorInfo {
+                    index: 0,
+                    name: "Mac".into(),
+                    width: 2560,
+                    height: 1664,
+                    is_primary: true,
+                });
+                return Ok(DisplayMode {
+                    width: primary.width,
+                    height: primary.height,
+                    refresh_hz: 60,
+                });
+            }
+            let hz = if refresh_hz == 0 { 120 } else { refresh_hz.clamp(30, 144) };
+            let mut display_id = 0u32;
+            let idx = unsafe { prism_mac_vdisplay_create(width, height, hz, &mut display_id) };
+            if idx < 0 {
+                anyhow::bail!("Mac 虚拟显示器创建失败（{width}×{height} @ {hz}Hz）");
+            }
+            self.virtual_monitor_index = Some(idx as u32);
+            Ok(DisplayMode {
+                width,
+                height,
+                refresh_hz: hz,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (monitor_index, width, height, refresh_hz);
-            Ok(())
-        }
-    }
-
-    pub fn restore_display_mode(&mut self) {
-        #[cfg(windows)]
-        {
-            if let Some(dev) = self.changed_device.take() {
-                win_impl::restore_display_mode(&dev);
-            }
+            anyhow::bail!("此主机不支持更改系统分辨率，请使用本地缩放")
         }
     }
 
@@ -134,9 +247,12 @@ impl DisplaySessionGuard {
 
 impl Drop for DisplaySessionGuard {
     fn drop(&mut self) {
-        self.restore_display_mode();
         if self.privacy_active {
             self.set_privacy_screen(false);
+        }
+        #[cfg(target_os = "macos")]
+        if self.virtual_monitor_index.take().is_some() {
+            unsafe { prism_mac_vdisplay_destroy() };
         }
     }
 }
@@ -230,9 +346,13 @@ pub fn uninstall_elevated_service() -> Result<()> {
 }
 
 #[cfg(windows)]
+pub(crate) use win_impl::{find_active_device_name, monitor_rect};
+
+#[cfg(windows)]
 mod win_impl {
     use anyhow::Result;
-    use prism_proto::MonitorInfo;
+    use prism_proto::{DisplayMode, DisplayModes, MonitorInfo};
+    use std::collections::BTreeMap;
     use tracing::{info, warn};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -240,7 +360,7 @@ mod win_impl {
         ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_TYPE,
         DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE,
         DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSWIDTH, DM_PELSHEIGHT,
-        ENUM_CURRENT_SETTINGS,
+        CDS_TEST, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         SendNotifyMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
@@ -300,72 +420,154 @@ mod win_impl {
         out
     }
 
-    pub fn set_display_mode(
-        monitor_index: u32,
-        width: u32,
-        height: u32,
-        refresh_hz: u32,
-    ) -> Result<Vec<u16>> {
-        let dev_name = find_active_device_name(monitor_index)
-            .ok_or_else(|| anyhow::anyhow!("未找到显示器 #{monitor_index}"))?;
-
-        unsafe {
-            let mut dm = DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            dm.dmPelsWidth = width;
-            dm.dmPelsHeight = height;
-            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-            if refresh_hz >= 30 {
-                dm.dmDisplayFrequency = refresh_hz;
-                dm.dmFields |= DM_DISPLAYFREQUENCY;
-            }
-
-            let ret = ChangeDisplaySettingsExW(
-                PCWSTR(dev_name.as_ptr()),
-                Some(&dm),
-                None,
-                CDS_TYPE(0),
-                None,
-            );
-            if ret != DISP_CHANGE_SUCCESSFUL {
-                // Retry without forcing refresh rate in case monitor doesn't advertise exact Hz
-                dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-                let ret2 = ChangeDisplaySettingsExW(
-                    PCWSTR(dev_name.as_ptr()),
-                    Some(&dm),
-                    None,
-                    CDS_TYPE(0),
-                    None,
-                );
-                if ret2 != DISP_CHANGE_SUCCESSFUL {
-                    anyhow::bail!(
-                        "切换显示器分辨率到 {}x{} 失败（该显示器可能不支持此分辨率，代码: {:?}）",
-                        width,
-                        height,
-                        ret2
-                    );
-                }
-            }
-            info!(monitor_index, width, height, refresh_hz, "Host display resolution updated");
-        }
-        Ok(dev_name)
+    fn read_mode(device: &[u16], index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        unsafe { EnumDisplaySettingsW(PCWSTR(device.as_ptr()), index, &mut dm) }
+            .as_bool()
+            .then_some(dm)
     }
 
-    pub fn restore_display_mode(dev_name: &[u16]) {
-        unsafe {
-            let ret = ChangeDisplaySettingsExW(
-                PCWSTR(dev_name.as_ptr()),
-                None,
-                None,
-                CDS_TYPE(0),
-                None,
+    fn current_mode(device: &[u16]) -> Result<DisplayMode> {
+        let dm = read_mode(device, ENUM_CURRENT_SETTINGS)
+            .ok_or_else(|| anyhow::anyhow!("无法读取主机当前显示模式"))?;
+        Ok(DisplayMode {
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+            refresh_hz: dm.dmDisplayFrequency,
+        })
+    }
+
+    pub(crate) fn monitor_rect(index: u32) -> Option<(i32, i32, u32, u32)> {
+        let name = find_active_device_name(index)?;
+        let dm = read_mode(&name, ENUM_CURRENT_SETTINGS)?;
+        let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        Some((pos.x, pos.y, dm.dmPelsWidth, dm.dmPelsHeight))
+    }
+
+    fn change_mode(device: &[u16], mode: DisplayMode, flags: CDS_TYPE) -> Result<()> {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            dmPelsWidth: mode.width,
+            dmPelsHeight: mode.height,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+            ..Default::default()
+        };
+        if mode.refresh_hz >= 2 {
+            dm.dmFields |= DM_DISPLAYFREQUENCY;
+            dm.dmDisplayFrequency = mode.refresh_hz;
+        }
+        let result = unsafe {
+            ChangeDisplaySettingsExW(PCWSTR(device.as_ptr()), Some(&dm), None, flags, None)
+        };
+        if result != DISP_CHANGE_SUCCESSFUL {
+            anyhow::bail!(
+                "主机无法切换到 {}×{}（系统返回 {}）",
+                mode.width,
+                mode.height,
+                result.0
             );
-            if ret != DISP_CHANGE_SUCCESSFUL {
-                warn!(?ret, "Restore display mode returned non-zero");
-            } else {
-                info!("Restored host original display resolution");
+        }
+        Ok(())
+    }
+
+    pub fn available_modes(index: u32, can_change: bool) -> Option<DisplayModes> {
+        let device = find_active_device_name(index)?;
+        let current = current_mode(&device).ok()?;
+        let mut options = DisplayModes {
+            monitor_index: index,
+            current: Some(current),
+            supported: Vec::new(),
+        };
+        if !can_change {
+            return Some(options);
+        }
+
+        // Keep the desktop refresh rate independent of the stream's FPS limit.
+        let mut rates = BTreeMap::<(u32, u32), Vec<u32>>::new();
+        for index in 0.. {
+            let Some(dm) = read_mode(&device, ENUM_DISPLAY_SETTINGS_MODE(index)) else {
+                break;
+            };
+            if dm.dmBitsPerPel == 32 && dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480 {
+                rates
+                    .entry((dm.dmPelsWidth, dm.dmPelsHeight))
+                    .or_default()
+                    .push(dm.dmDisplayFrequency);
+            }
+        }
+        for ((width, height), mut hz) in rates.into_iter().rev() {
+            hz.sort_unstable_by_key(|rate| (rate.abs_diff(current.refresh_hz), *rate));
+            hz.dedup();
+            for refresh_hz in hz {
+                let mode = DisplayMode {
+                    width,
+                    height,
+                    refresh_hz,
+                };
+                if change_mode(&device, mode, CDS_TEST).is_ok() {
+                    options.supported.push(mode);
+                    break;
+                }
+            }
+        }
+        Some(options)
+    }
+
+    // Serialize display changes and prevent two sessions from restoring
+    // one another's temporary mode on the same device.
+    static CLAIMED: parking_lot::Mutex<Vec<Vec<u16>>> = parking_lot::Mutex::new(Vec::new());
+
+    #[derive(Default)]
+    pub struct SessionModes {
+        originals: BTreeMap<Vec<u16>, DisplayMode>,
+    }
+
+    impl SessionModes {
+        pub fn set(&mut self, index: u32, mut mode: DisplayMode) -> Result<DisplayMode> {
+            let device = find_active_device_name(index)
+                .ok_or_else(|| anyhow::anyhow!("找不到主机显示器 #{index}"))?;
+            let mut claimed = CLAIMED.lock();
+            if claimed.contains(&device) && !self.originals.contains_key(&device) {
+                anyhow::bail!("另一会话正在使用此显示器的临时分辨率");
+            }
+            if mode.width == 0 || mode.height == 0 {
+                if let Some(original) = self.originals.get(&device) {
+                    change_mode(&device, *original, CDS_TYPE(0))?;
+                    self.originals.remove(&device);
+                    claimed.retain(|d| d != &device);
+                }
+                return current_mode(&device);
+            }
+
+            let current = current_mode(&device)?;
+            if current == mode {
+                return Ok(current);
+            }
+            if change_mode(&device, mode, CDS_TEST).is_err() {
+                // Older clients may request a refresh rate that is unavailable.
+                mode.refresh_hz = 0;
+                change_mode(&device, mode, CDS_TEST)?;
+            }
+            change_mode(&device, mode, CDS_TYPE(0))?;
+            if !self.originals.contains_key(&device) {
+                claimed.push(device.clone());
+                self.originals.insert(device.clone(), current);
+            }
+            current_mode(&device)
+        }
+    }
+
+    impl Drop for SessionModes {
+        fn drop(&mut self) {
+            let mut claimed = CLAIMED.lock();
+            for (device, original) in &self.originals {
+                if let Err(e) = change_mode(device, *original, CDS_TYPE(0)) {
+                    warn!(error = %e, "Could not restore session display mode");
+                }
+                claimed.retain(|d| d != device);
             }
         }
     }
@@ -448,7 +650,7 @@ mod win_impl {
         CursorShapeKind::Default
     }
 
-    fn find_active_device_name(target_idx: u32) -> Option<Vec<u16>> {
+    pub(crate) fn find_active_device_name(target_idx: u32) -> Option<Vec<u16>> {
         let mut dev_idx = 0u32;
         let mut active_idx = 0u32;
         unsafe {
@@ -462,6 +664,9 @@ mod win_impl {
                 }
                 dev_idx += 1;
                 if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0 {
+                    continue;
+                }
+                if read_mode(&dd.DeviceName, ENUM_CURRENT_SETTINGS).is_none() {
                     continue;
                 }
                 if active_idx == target_idx {

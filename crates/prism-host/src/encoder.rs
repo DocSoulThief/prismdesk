@@ -13,6 +13,14 @@ use tracing::{debug, info};
 
 /// Locate `ffmpeg` on PATH or in standard Winget / system installation folders.
 pub fn find_ffmpeg() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg")))
+        .filter(|path| path.is_file())
+    {
+        return Some(path);
+    }
     if let Ok(out) = Command::new("ffmpeg").arg("-version").output() {
         if out.status.success() {
             return Some(PathBuf::from("ffmpeg"));
@@ -79,23 +87,41 @@ pub struct EncoderCapabilities {
     pub available_codecs: Vec<VideoCodec>,
 }
 
+impl EncoderCapabilities {
+    pub fn resolve(&self, mut config: StreamConfig) -> StreamConfig {
+        if !self.available_codecs.contains(&config.codec) {
+            // A request for full chroma should retain it across codec families.
+            config.codec = self.available_codecs.iter().copied()
+                .find(|&codec| is_444_codec(config.codec) && is_444_codec(codec))
+                .or_else(|| self.available_codecs.first().copied())
+                .unwrap_or(VideoCodec::LosslessRgbTile);
+        }
+        config
+    }
+}
+
 /// Probe the system for hardware (NVENC) and software 4:4:4 FFmpeg encoders.
 pub fn detect_capabilities() -> EncoderCapabilities {
     let ffmpeg_path = find_ffmpeg();
+    #[cfg(target_os = "macos")]
+    let hevc_backend: Option<String> = None;
+    #[cfg(not(target_os = "macos"))]
     let mut hevc_backend = None;
     let mut h264_backend = None;
     let mut available = Vec::new();
 
     if let Some(ref ff) = ffmpeg_path {
-        // Test HEVC 4:4:4: prefer NVIDIA NVENC hardware, fall back to libx265
-        if probe_ffmpeg_444(ff, "hevc_nvenc") {
-            hevc_backend = Some("hevc_nvenc".to_string());
-        } else if probe_ffmpeg_444(ff, "libx265") {
-            hevc_backend = Some("libx265".to_string());
+        // On macOS keep VideoToolbox for low latency and use x264 high444
+        // for text. Software x265 can't keep up with a 60 Hz Retina desktop.
+        #[cfg(not(target_os = "macos"))]
+        {
+            if probe_ffmpeg_444(ff, "hevc_nvenc") {
+                hevc_backend = Some("hevc_nvenc".to_string());
+            } else if probe_ffmpeg_444(ff, "libx265") {
+                hevc_backend = Some("libx265".to_string());
+            }
         }
-
-        // Test H.264 4:4:4: prefer NVIDIA NVENC hardware, fall back to libx264
-        if probe_ffmpeg_444(ff, "h264_nvenc") {
+        if !cfg!(target_os = "macos") && probe_ffmpeg_444(ff, "h264_nvenc") {
             h264_backend = Some("h264_nvenc".to_string());
         } else if probe_ffmpeg_444(ff, "libx264") {
             h264_backend = Some("libx264".to_string());
@@ -136,26 +162,29 @@ pub fn detect_capabilities() -> EncoderCapabilities {
     }
 }
 
+const NVENC_444_FILTER: &str =
+    "hwupload_cuda,scale_cuda=format=yuv444p:out_range=pc:out_color_matrix=bt709";
+
 fn probe_ffmpeg_444(ffmpeg: &PathBuf, encoder_name: &str) -> bool {
     let mut cmd = Command::new(ffmpeg);
+    let nvenc = encoder_name.ends_with("_nvenc");
     cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=256x256:r=30:d=0.05",
-        "-vf",
-        "scale=in_range=full:out_range=full:out_color_matrix=bt709,format=yuv444p",
-        "-c:v",
-        encoder_name,
-        "-pix_fmt",
-        "yuv444p",
+        "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+        "-i", "color=c=black:s=256x256:r=30:d=0.05,format=bgr0",
+        "-vf", if nvenc { NVENC_444_FILTER } else {
+            "scale=in_range=full:out_range=full:out_color_matrix=bt709,format=yuv444p"
+        },
+        "-c:v", encoder_name,
     ]);
-    if encoder_name == "libx264" {
-        cmd.args(["-profile:v", "high444"]);
+    if !nvenc {
+        cmd.args(["-pix_fmt", "yuv444p"]);
     }
+    match encoder_name {
+        "hevc_nvenc" => cmd.args(["-profile:v", "rext"]),
+        "h264_nvenc" => cmd.args(["-profile:v", "high444p"]),
+        "libx264" => cmd.args(["-profile:v", "high444"]),
+        _ => &mut cmd,
+    };
     let format = if matches!(encoder_name, "hevc_nvenc" | "libx265") {
         "hevc"
     } else {
@@ -181,6 +210,7 @@ pub struct VideoEncoderEngine {
     height: u32,
     frame_id: u32,
     backend: ActiveBackend,
+    hybrid_refiner: LosslessTileEncoder,
 }
 
 enum ActiveBackend {
@@ -192,15 +222,7 @@ enum ActiveBackend {
 
 impl VideoEncoderEngine {
     pub fn new(caps: EncoderCapabilities, config: StreamConfig, width: u32, height: u32) -> Result<Self> {
-        let mut effective_cfg = config;
-        if !caps.available_codecs.contains(&effective_cfg.codec) {
-            effective_cfg.codec = caps
-                .available_codecs
-                .first()
-                .copied()
-                .unwrap_or(VideoCodec::LosslessRgbTile);
-        }
-
+        let effective_cfg = caps.resolve(config);
         let backend = Self::create_backend(&caps, effective_cfg, width, height)?;
         Ok(Self {
             caps,
@@ -209,7 +231,46 @@ impl VideoEncoderEngine {
             height,
             frame_id: 1,
             backend,
+            hybrid_refiner: LosslessTileEncoder::new(1),
         })
+    }
+
+    /// Encode a compact incremental `LosslessRgbTile` refinement packet for the Hybrid Clarity Mode
+    /// after a hardware HEVC stream settles (no motion for >= 350ms). Uses dirty-tile diffing and
+    /// caps payload at 512 KiB so static refinement never causes a Wi-Fi burst or capture hitch.
+    pub fn encode_static_lossless_refinement(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Option<EncodedFrame>> {
+        if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+            return Ok(None);
+        }
+        let ts = now_us();
+        if let Some((data, is_kf)) =
+            self.hybrid_refiner
+                .encode(bgra, width, height, (width * 4) as usize, false)?
+        {
+            // Skip oversized full-photo bursts; keep refinement strictly lightweight for text/UI
+            if data.len() > 512 * 1024 {
+                return Ok(None);
+            }
+            let id = self.frame_id;
+            self.frame_id = self.frame_id.wrapping_add(1).max(1);
+            Ok(Some(EncodedFrame {
+                frame_id: id,
+                timestamp_us: ts,
+                codec: VideoCodec::LosslessRgbTile,
+                color_space: ColorSpace::Bgra8,
+                width,
+                height,
+                is_keyframe: is_kf,
+                data,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn active_codec(&self) -> VideoCodec {
@@ -279,15 +340,7 @@ impl VideoEncoderEngine {
     }
 
     pub fn reconfigure(&mut self, config: StreamConfig, width: u32, height: u32) -> Result<()> {
-        let mut effective = config;
-        if !self.caps.available_codecs.contains(&effective.codec) {
-            effective.codec = self
-                .caps
-                .available_codecs
-                .first()
-                .copied()
-                .unwrap_or(VideoCodec::LosslessRgbTile);
-        }
+        let effective = self.caps.resolve(config);
         info!(
             codec = ?effective.codec,
             bitrate_kbps = effective.bitrate_kbps,
@@ -415,7 +468,9 @@ fn add_ffmpeg_packet_output(cmd: &mut Command, stream: &str, format: &str) {
     let outputs = format!(
         "[f=framecrc:flush_packets=1]pipe:2|[f={format}:fflags=-autobsf:flush_packets=1]pipe:1"
     );
-    cmd.args(["-nostats", "-map", stream, "-f", "tee", &outputs]);
+    // Let Desktop Duplication supply variable-rate timestamps. A CFR muxer
+    // would otherwise fill a long static interval with duplicate pictures.
+    cmd.args(["-nostats", "-map", stream, "-fps_mode", "passthrough", "-f", "tee", &outputs]);
 }
 
 fn spawn_packet_encoder(cmd: &mut Command) -> Result<(Child, Receiver<AccessUnit>)> {
@@ -431,7 +486,7 @@ fn spawn_packet_encoder(cmd: &mut Command) -> Result<(Child, Receiver<AccessUnit
         let _ = child.wait();
         anyhow::bail!("missing FFmpeg encoder output pipes");
     };
-    let (tx, rx) = bounded(2);
+    let (tx, rx) = bounded(1);
     thread::spawn(move || {
         if let Err(error) = read_ffmpeg_packets(BufReader::new(stderr), stdout, tx) {
             tracing::warn!(%error, "FFmpeg encoder output interrupted");
@@ -512,9 +567,8 @@ impl FfmpegPipeEncoder {
         // Tight single-frame VBV cap prevents Wi-Fi bursts when opening/closing windows!
         let vbv_buf_k = (bitrate_k / 15).clamp(400, 1_200);
         let cq = config.cq.clamp(0, 35);
-        // In ULL VBR mode, cq=22 gives crisp 2K text at ~1-4 Mbps idle and bursts smoothly to maxrate on motion,
-        // eliminating CBR filler padding that floods Wi-Fi / Tailscale links!
-        let nv_cq = if is_444_codec(codec) { cq.max(16) } else { cq.max(22) };
+        // Keep the requested desktop detail within the existing VBR and VBV limits.
+        let nv_cq = if is_444_codec(codec) { cq.max(16) } else { cq.max(18) };
 
         let is_444 = is_444_codec(codec);
         let is_nvenc = matches!(encoder_name, "hevc_nvenc" | "h264_nvenc");
@@ -552,9 +606,15 @@ impl FfmpegPipeEncoder {
             if is_444 {
                 cmd.args([
                     "-vf",
-                    "hwupload_cuda,scale_cuda=format=yuv444p",
+                    NVENC_444_FILTER,
                     "-c:v",
                     encoder_name,
+                    "-profile:v",
+                    if encoder_name == "hevc_nvenc" { "rext" } else { "high444p" },
+                    "-color_range", "pc",
+                    "-colorspace", "bt709",
+                    "-color_primaries", "bt709",
+                    "-color_trc", "bt709",
                 ]);
             } else {
                 // Zero-swscale direct GPU bgr0 -> NVENC Hardware Main (0ms CPU color conversion!)
@@ -729,6 +789,18 @@ pub struct ZeroCopyDdaEncoder {
     frame_id: u32,
 }
 
+// With dup_frames=0, Desktop Duplication can return several updates in rapid
+// succession while its capture clock catches up after idle. Rebase on arrival
+// before NVENC, with half a frame of jitter tolerance. The first change after
+// idle goes straight through. Neither a lone last edit nor a reference is lost.
+#[cfg(windows)]
+fn dda_pacing_filter(fps: u16) -> String {
+    format!(
+        "settb=AVTB,setpts='if(N,max(time(0)*1000000-RTCSTART-500000/{fps},\
+         PREV_OUTPTS+1000000/{fps}),0)',realtime=limit=0.02"
+    )
+}
+
 impl ZeroCopyDdaEncoder {
     pub fn try_spawn(
         caps: &EncoderCapabilities,
@@ -761,10 +833,12 @@ impl ZeroCopyDdaEncoder {
             let gop = (fps as u32) * 4;
             let bitrate_k = config.bitrate_kbps.max(2_000);
             let vbv_buf_k = (bitrate_k / 15).clamp(400, 1_200);
-            let nv_cq = config.cq.clamp(16, 35).max(22);
+            let nv_cq = config.cq.clamp(18, 35);
             let draw_flag = if draw_mouse { 1 } else { 0 };
+            let output_index = crate::capture::ddagrab_output_index(monitor_index)?;
             let filter = format!(
-                "ddagrab=output_idx={monitor_index}:framerate={fps}:draw_mouse={draw_flag}:dup_frames=0[capture]"
+                "ddagrab=output_idx={output_index}:framerate={fps}:draw_mouse={draw_flag}:dup_frames=0,{}[capture]",
+                dda_pacing_filter(fps)
             );
 
             let mut cmd = Command::new(ff);
@@ -902,6 +976,38 @@ impl Drop for ZeroCopyDdaEncoder {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn dda_pacing_limits_a_burst_after_idle_without_filling_the_gap() -> Result<()> {
+        let Some(ffmpeg) = detect_capabilities().ffmpeg_path else {
+            return Ok(());
+        };
+        // Two sparse frames followed by a 220 Hz source. No desktop access.
+        let filter = format!(
+            "color=black:size=32x32:r=220,trim=end_frame=16,settb=AVTB,\
+             setpts='if(lt(N,2),N*16666,220000+(N-2)*4545)',realtime,{}[out]",
+            dda_pacing_filter(60)
+        );
+        let output = Command::new(ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-filter_complex", &filter,
+                "-map", "[out]", "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
+                "-c:v", "wrapped_avframe", "-f", "framecrc", "pipe:1",
+            ])
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let pts: Vec<i64> = String::from_utf8(output.stdout)?
+            .lines()
+            .filter(|line| line.starts_with("0,"))
+            .map(|line| line.split(',').nth(2).unwrap().trim().parse().unwrap())
+            .collect();
+        assert_eq!(pts.len(), 16);
+        assert_eq!(pts[0], 0);
+        assert!(pts[2] >= 190_000, "idle gap disappeared: {pts:?}");
+        assert!(pts.windows(2).all(|w| w[1] - w[0] >= 16_665), "{pts:?}");
+        Ok(())
+    }
+
     #[test]
     fn ffmpeg_packet_reader_respects_sizes_and_keyframe_flags() {
         let stderr = b"#tb 0: 1/60\nwarning message\n\
@@ -925,65 +1031,73 @@ mod tests {
     }
 
     #[test]
-    fn hevc_444_hardware_encode_produces_valid_access_units() {
-        let caps = detect_capabilities();
-        assert!(
-            caps.available_codecs.contains(&VideoCodec::LosslessRgbTile),
-            "Lossless RGB Tile must always be available"
-        );
-
-        if !caps.available_codecs.contains(&VideoCodec::Hevc444) {
-            // Skip FFmpeg test on environments without ffmpeg
-            return;
-        }
-
-        let w = 640u32;
-        let h = 360u32;
-        let cfg = StreamConfig {
-            codec: VideoCodec::Hevc444,
-            bitrate_kbps: 15_000,
-            target_fps: 60,
-            cq: 14,
+    fn preserve_full_chroma_when_changing_codec_family() {
+        let mut caps = EncoderCapabilities {
+            ffmpeg_path: None,
+            hevc_backend: None,
+            h264_backend: None,
+            available_codecs: vec![VideoCodec::HevcHardware, VideoCodec::H264_444, VideoCodec::LosslessRgbTile],
         };
-        let mut engine = VideoEncoderEngine::new(caps, cfg, w, h).expect("create HEVC 4:4:4 engine");
+        let mut cfg = StreamConfig { codec: VideoCodec::Hevc444, ..Default::default() };
+        assert_eq!(caps.resolve(cfg).codec, VideoCodec::H264_444);
+        cfg.codec = VideoCodec::HevcHardware;
+        assert_eq!(caps.resolve(cfg), cfg);
+        caps.available_codecs.remove(1);
+        cfg.codec = VideoCodec::Hevc444;
+        assert_eq!(caps.resolve(cfg).codec, VideoCodec::HevcHardware);
+    }
 
-        // Create a 1-pixel alternating red/blue 4:4:4 test frame
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let off = ((y * w + x) * 4) as usize;
-                if (x & 1) == 0 {
-                    bgra[off] = 0;     // B
-                    bgra[off + 1] = 0; // G
-                    bgra[off + 2] = 255; // R
-                } else {
-                    bgra[off] = 255;   // B
-                    bgra[off + 1] = 0; // G
-                    bgra[off + 2] = 0; // R
+    #[test]
+    fn full_chroma_codecs_preserve_alternating_one_pixel_stripes() -> Result<()> {
+        let caps = detect_capabilities();
+        assert!(caps.available_codecs.contains(&VideoCodec::LosslessRgbTile));
+        for codec in caps.available_codecs.iter().copied().filter(|&c| is_444_codec(c)) {
+            let (w, h) = (320, 180);
+            let cfg = StreamConfig {
+                codec, bitrate_kbps: 15_000, target_fps: 60, cq: 16,
+            };
+            let mut engine = VideoEncoderEngine::new(caps.clone(), cfg, w, h)?;
+            let mut pixels = [0u8, 0, 255, 255, 255, 0, 0, 255].repeat((w * h / 2) as usize);
+            let mut packets = 0;
+            let mut first_key = None;
+            for i in 0..8 {
+                pixels[0] = i * 30;
+                for f in engine.encode_bgra(&pixels, w, h, false)? {
+                    assert_eq!(f.codec, codec);
+                    assert_eq!(f.color_space, ColorSpace::Yuv444FullBt709);
+                    assert!(!f.data.is_empty());
+                    packets += 1;
+                    if f.is_keyframe && first_key.is_none() {
+                        first_key = Some(f.data);
+                    }
                 }
-                bgra[off + 3] = 255;
             }
+            assert!(packets >= 3, "{codec:?} emitted {packets} packets");
+            // Decode the actual bitstream. Converting a 4:2:0 source back to
+            // 4:4:4 cannot restore the alternating single-pixel chroma here.
+            let format = if codec == VideoCodec::Hevc444 { "hevc" } else { "h264" };
+            let mut ff = Command::new(caps.ffmpeg_path.as_ref().unwrap())
+                .args([
+                    "-loglevel", "error", "-f", format, "-i", "pipe:0", "-frames:v", "1",
+                    "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            ff.stdin.take().unwrap().write_all(&first_key.context("missing IDR")?)?;
+            let out = ff.wait_with_output()?;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout.len(), (w * h * 3) as usize);
+            let pairs = out.stdout.chunks_exact(6);
+            let total = pairs.len();
+            let good = pairs.filter(|px| {
+                px[0] > 190 && px[1] < 65 && px[2] < 65 &&
+                px[3] < 65 && px[4] < 65 && px[5] > 190
+            }).count();
+            assert!(good * 100 >= total * 98, "{codec:?} only {good} of {total} red/blue pairs");
         }
-
-        let mut total_aus = 0usize;
-        let mut saw_keyframe = false;
-        for i in 0..8 {
-            // Slight pixel shift so every frame has fresh content
-            bgra[0] = (i * 30) as u8;
-            let frames = engine.encode_bgra(&bgra, w, h, false).expect("encode HEVC 4:4:4 frame");
-            for f in frames {
-                assert_eq!(f.codec, VideoCodec::Hevc444);
-                assert_eq!(f.color_space, ColorSpace::Yuv444FullBt709);
-                assert!(!f.data.is_empty());
-                if f.is_keyframe {
-                    saw_keyframe = true;
-                }
-                total_aus += 1;
-            }
-        }
-
-        assert!(total_aus >= 3, "expected at least 3 HEVC 4:4:4 AUs, got {total_aus}");
-        assert!(saw_keyframe, "expected at least one IDR keyframe AU");
+        Ok(())
     }
 }
 
@@ -1022,7 +1136,7 @@ mod mac_vt_impl {
     impl MacVtHevcEncoder {
         pub fn new(width: u32, height: u32, cfg: StreamConfig) -> Result<Self> {
             let fps = cfg.target_fps.clamp(15, 144) as u32;
-            let bitrate = cfg.bitrate_kbps.max(4_000);
+            let bitrate = cfg.bitrate_kbps.max(2_000);
             let handle = unsafe { prism_vt_enc_create(width, height, fps, bitrate) };
             if handle.is_null() {
                 return Err(anyhow!(

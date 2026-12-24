@@ -1,25 +1,81 @@
 use prism_proto::{InputEvent, MouseButton};
 use std::collections::HashSet;
 
+#[derive(Clone, Copy)]
+struct PointerBounds {
+    origin: [f64; 2],
+    size: [f64; 2],
+}
+
+impl PointerBounds {
+    #[cfg(windows)]
+    fn for_monitor(monitor: u32) -> Option<Self> {
+        let (x, y, w, h) = crate::display::monitor_rect(monitor)?;
+        Some(Self {
+            origin: [x as f64, y as f64],
+            size: [w as f64, h as f64],
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn for_monitor(monitor: u32) -> Option<Self> {
+        extern "C" {
+            fn prism_display_bounds(index: u32, bounds: *mut f64) -> bool;
+        }
+        let mut bounds = [0.0; 4];
+        if !unsafe { prism_display_bounds(monitor, bounds.as_mut_ptr()) } {
+            return None;
+        }
+        let [x, y, width, height] = bounds;
+        Some(Self {
+            origin: [x, y],
+            size: [width, height],
+        })
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn for_monitor(_: u32) -> Option<Self> {
+        None
+    }
+
+    fn point(self, x: f32, y: f32) -> [f64; 2] {
+        std::array::from_fn(|i| {
+            let pos = f64::from([x, y][i]) * self.size[i];
+            self.origin[i] + pos.clamp(0.0, (self.size[i] - 1.0).max(0.0))
+        })
+    }
+}
+
+#[test]
+fn pointer_uses_selected_display_origin_and_never_crosses_its_boundary() {
+    let screen = PointerBounds {
+        origin: [-1710., -80.],
+        size: [1710., 1112.],
+    };
+    assert_eq!(screen.point(0.5, 0.5), [-855., 476.]);
+    assert_eq!(screen.point(1., 1.), [-1., 1031.]);
+    assert_eq!(screen.point(-1., 2.), [-1710., 1031.]);
+}
+
 /// Injects remote keyboard & mouse events into the host OS while tracking pressed keys/buttons
 /// so nothing is ever left stuck when the client loses focus or disconnects.
 pub struct InputInjector {
+    bounds: Option<PointerBounds>,
     pressed_keys: HashSet<(u16, bool)>,
     pressed_buttons: HashSet<u8>,
 }
 
-impl Default for InputInjector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl InputInjector {
-    pub fn new() -> Self {
+    pub fn new(monitor: u32) -> Self {
         Self {
+            bounds: PointerBounds::for_monitor(monitor),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
         }
+    }
+
+    pub fn select_monitor(&mut self, monitor: u32) {
+        self.bounds = PointerBounds::for_monitor(monitor);
     }
 
     pub fn handle_event(&mut self, ev: InputEvent) {
@@ -37,9 +93,17 @@ impl InputInjector {
                 os_inject_key(scancode, extended, pressed);
             }
             InputEvent::MouseMoveAbs { x, y } => {
-                os_inject_mouse_abs(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                if let Some(bounds) = self.bounds {
+                    let [px, py] = bounds.point(x, y);
+                    os_inject_mouse_abs(px, py);
+                }
             }
             InputEvent::MouseMoveRel { dx, dy } => {
+                #[cfg(target_os = "macos")]
+                if let Some(bounds) = self.bounds {
+                    mac_input::inject_mouse_rel(dx, dy, bounds);
+                }
+                #[cfg(not(target_os = "macos"))]
                 os_inject_mouse_rel(dx, dy);
             }
             InputEvent::MouseButton { button, pressed } => {
@@ -134,14 +198,25 @@ fn os_inject_key(scancode: u16, extended: bool, pressed: bool) {
 }
 
 #[cfg(windows)]
-fn os_inject_mouse_abs(nx: f32, ny: f32) {
+fn os_inject_mouse_abs(x: f64, y: f64) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
     };
 
-    let dx = (nx * 65535.0).round() as i32;
-    let dy = (ny * 65535.0).round() as i32;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    let absolute = |point: f64, start, extent| {
+        let origin = unsafe { GetSystemMetrics(start) };
+        let size = unsafe { GetSystemMetrics(extent) }.max(1);
+        // A fractional normalized coordinate may fall just below a pixel boundary.
+        let pixel = (point - f64::from(origin) + 0.001).floor() + 0.5;
+        (pixel * 65536.0 / f64::from(size)).clamp(0.0, 65535.0) as i32
+    };
+    let dx = absolute(x, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN);
+    let dy = absolute(y, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN);
 
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -311,9 +386,6 @@ mod mac_input {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
-        fn CGMainDisplayID() -> u32;
-        fn CGDisplayPixelsWide(display: u32) -> usize;
-        fn CGDisplayPixelsHigh(display: u32) -> usize;
         fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
         fn CGEventCreateMouseEvent(
             source: *mut c_void,
@@ -350,15 +422,9 @@ mod mac_input {
         }
     }
 
-    pub fn inject_mouse_abs(nx: f32, ny: f32) {
+    pub fn inject_mouse_abs(x: f64, y: f64) {
         unsafe {
-            let disp = CGMainDisplayID();
-            let w = CGDisplayPixelsWide(disp).max(1) as f64;
-            let h = CGDisplayPixelsHigh(disp).max(1) as f64;
-            let pt = CGPoint {
-                x: (nx as f64 * w).clamp(0.0, w - 1.0),
-                y: (ny as f64 * h).clamp(0.0, h - 1.0),
-            };
+            let pt = CGPoint { x, y };
             LAST_X_BITS.store(pt.x.to_bits(), Ordering::Relaxed);
             LAST_Y_BITS.store(pt.y.to_bits(), Ordering::Relaxed);
             let dragging = LEFT_DOWN.load(Ordering::Relaxed) || RIGHT_DOWN.load(Ordering::Relaxed);
@@ -381,24 +447,14 @@ mod mac_input {
         }
     }
 
-    pub fn inject_mouse_rel(dx: i32, dy: i32) {
-        unsafe {
-            let disp = CGMainDisplayID();
-            let w = CGDisplayPixelsWide(disp).max(1) as f64;
-            let h = CGDisplayPixelsHigh(disp).max(1) as f64;
-            let cur = current_point();
-            let pt = CGPoint {
-                x: (cur.x + dx as f64).clamp(0.0, w - 1.0),
-                y: (cur.y + dy as f64).clamp(0.0, h - 1.0),
-            };
-            LAST_X_BITS.store(pt.x.to_bits(), Ordering::Relaxed);
-            LAST_Y_BITS.store(pt.y.to_bits(), Ordering::Relaxed);
-            let ev = CGEventCreateMouseEvent(std::ptr::null_mut(), K_CG_EVENT_MOUSE_MOVED, pt, 0);
-            if !ev.is_null() {
-                CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
-                CFRelease(ev);
-            }
-        }
+    pub(super) fn inject_mouse_rel(dx: i32, dy: i32, bounds: super::PointerBounds) {
+        let [x, y] = bounds.origin;
+        let [w, h] = bounds.size;
+        let cur = current_point();
+        inject_mouse_abs(
+            (cur.x + f64::from(dx)).clamp(x, x + w - 1.0),
+            (cur.y + f64::from(dy)).clamp(y, y + h - 1.0),
+        );
     }
 
     pub fn inject_mouse_button(button: MouseButton, pressed: bool) {
@@ -608,12 +664,8 @@ fn os_inject_key(scancode: u16, extended: bool, pressed: bool) {
     mac_input::inject_key(scancode, extended, pressed);
 }
 #[cfg(target_os = "macos")]
-fn os_inject_mouse_abs(nx: f32, ny: f32) {
-    mac_input::inject_mouse_abs(nx, ny);
-}
-#[cfg(target_os = "macos")]
-fn os_inject_mouse_rel(dx: i32, dy: i32) {
-    mac_input::inject_mouse_rel(dx, dy);
+fn os_inject_mouse_abs(x: f64, y: f64) {
+    mac_input::inject_mouse_abs(x, y);
 }
 #[cfg(target_os = "macos")]
 fn os_inject_mouse_button(button: MouseButton, pressed: bool) {
@@ -627,10 +679,26 @@ fn os_inject_mouse_wheel(dx: f32, dy: f32) {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn os_inject_key(_scancode: u16, _extended: bool, _pressed: bool) {}
 #[cfg(not(any(windows, target_os = "macos")))]
-fn os_inject_mouse_abs(_nx: f32, _ny: f32) {}
+fn os_inject_mouse_abs(_x: f64, _y: f64) {}
 #[cfg(not(any(windows, target_os = "macos")))]
 fn os_inject_mouse_rel(_dx: i32, _dy: i32) {}
 #[cfg(not(any(windows, target_os = "macos")))]
 fn os_inject_mouse_button(_button: MouseButton, _pressed: bool) {}
 #[cfg(not(any(windows, target_os = "macos")))]
 fn os_inject_mouse_wheel(_dx: f32, _dy: f32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::PointerBounds;
+
+    #[test]
+    fn absolute_motion_targets_the_selected_display_in_desktop_coordinates() {
+        let retina = PointerBounds {
+            origin: [-1710.0, 80.0],
+            size: [1710.0, 1112.0],
+        };
+        assert_eq!(retina.point(0.0, 0.0), [-1710.0, 80.0]);
+        assert_eq!(retina.point(0.5, 0.5), [-855.0, 636.0]);
+        assert_eq!(retina.point(1.0, 1.0), [-1.0, 1191.0]);
+    }
+}

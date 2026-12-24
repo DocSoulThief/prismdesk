@@ -56,6 +56,7 @@ extern "C" {
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFNumberCreate(
         allocator: CFAllocatorRef,
@@ -75,6 +76,8 @@ extern "C" {
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: CFTypeRef;
+    static kCVPixelBufferMetalCompatibilityKey: CFTypeRef;
+    static kCVPixelBufferIOSurfacePropertiesKey: CFTypeRef;
 
     fn CVPixelBufferLockBaseAddress(pixel_buffer: CVImageBufferRef, lock_flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVImageBufferRef, unlock_flags: u64) -> i32;
@@ -82,6 +85,72 @@ extern "C" {
     fn CVPixelBufferGetBytesPerRow(pixel_buffer: CVImageBufferRef) -> usize;
     fn CVPixelBufferGetWidth(pixel_buffer: CVImageBufferRef) -> usize;
     fn CVPixelBufferGetHeight(pixel_buffer: CVImageBufferRef) -> usize;
+    fn CVPixelBufferGetIOSurface(pixel_buffer: CVImageBufferRef) -> *mut c_void;
+}
+
+/// RAII-retained macOS `CVPixelBufferRef` backed by an `IOSurface` for zero-copy Metal GPU rendering.
+pub struct RetainedPixelBuffer {
+    ptr: CVImageBufferRef,
+    pub width: u32,
+    pub height: u32,
+}
+
+unsafe impl Send for RetainedPixelBuffer {}
+unsafe impl Sync for RetainedPixelBuffer {}
+
+impl std::fmt::Debug for RetainedPixelBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetainedPixelBuffer")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+impl RetainedPixelBuffer {
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    /// Fallback CPU readback (used only for rare 15s thumbnail snapshots or if Metal import fails).
+    pub fn copy_bgra(&self) -> Vec<u8> {
+        unsafe {
+            if self.ptr.is_null()
+                || CVPixelBufferLockBaseAddress(self.ptr, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) != 0
+            {
+                return Vec::new();
+            }
+            let width = CVPixelBufferGetWidth(self.ptr);
+            let height = CVPixelBufferGetHeight(self.ptr);
+            let stride = CVPixelBufferGetBytesPerRow(self.ptr);
+            let base = CVPixelBufferGetBaseAddress(self.ptr);
+            let row_bytes = width * 4;
+            let mut bgra = Vec::with_capacity(row_bytes * height);
+            if !base.is_null() && width > 0 && height > 0 {
+                if stride == row_bytes {
+                    bgra.extend_from_slice(std::slice::from_raw_parts(base, row_bytes * height));
+                } else {
+                    for y in 0..height {
+                        bgra.extend_from_slice(std::slice::from_raw_parts(
+                            base.add(y * stride),
+                            row_bytes,
+                        ));
+                    }
+                }
+            }
+            let _ = CVPixelBufferUnlockBaseAddress(self.ptr, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
+            bgra
+        }
+    }
+}
+
+impl Drop for RetainedPixelBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { CFRelease(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -173,11 +242,27 @@ extern "C" fn vt_output_callback(
         return;
     }
     unsafe {
+        let width = CVPixelBufferGetWidth(image_buffer);
+        let height = CVPixelBufferGetHeight(image_buffer);
+        if width == 0 || height == 0 {
+            return;
+        }
+        // Fast zero-copy path: retain IOSurface-backed CVPixelBuffer directly for Metal GPU sampling!
+        if !CVPixelBufferGetIOSurface(image_buffer).is_null() {
+            CFRetain(image_buffer);
+            let slot = &mut *(source_frame_ref_con as *mut Option<DecodedFrame>);
+            *slot = Some(DecodedFrame::MetalSurface(std::sync::Arc::new(
+                RetainedPixelBuffer {
+                    ptr: image_buffer,
+                    width: width as u32,
+                    height: height as u32,
+                },
+            )));
+            return;
+        }
         if CVPixelBufferLockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) != 0 {
             return;
         }
-        let width = CVPixelBufferGetWidth(image_buffer);
-        let height = CVPixelBufferGetHeight(image_buffer);
         let stride = CVPixelBufferGetBytesPerRow(image_buffer);
         let base = CVPixelBufferGetBaseAddress(image_buffer);
 
@@ -434,16 +519,29 @@ impl VideoToolboxDecoder {
                 K_CF_NUMBER_SINT32_TYPE,
                 &pix_fmt as *const i32 as *const c_void,
             );
-            let keys = [kCVPixelBufferPixelFormatTypeKey];
-            let vals = [num_ref];
+            let empty_dict = CFDictionaryCreate(
+                kCFAllocatorDefault,
+                ptr::null(),
+                ptr::null(),
+                0,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            );
+            let keys = [
+                kCVPixelBufferPixelFormatTypeKey,
+                kCVPixelBufferMetalCompatibilityKey,
+                kCVPixelBufferIOSurfacePropertiesKey,
+            ];
+            let vals = [num_ref, kCFBooleanTrue, empty_dict];
             let dest_attrs = CFDictionaryCreate(
                 kCFAllocatorDefault,
                 keys.as_ptr(),
                 vals.as_ptr(),
-                1,
+                3,
                 &kCFTypeDictionaryKeyCallBacks as *const c_void,
                 &kCFTypeDictionaryValueCallBacks as *const c_void,
             );
+            CFRelease(empty_dict);
             CFRelease(num_ref);
 
             let cb = VTDecompressionOutputCallbackRecord {

@@ -16,15 +16,15 @@ if ! command -v cargo >/dev/null 2>&1; then
     source "$HOME/.cargo/env"
 fi
 
-echo "=== [2/4] 检查 FFmpeg（用于 HEVC / H.264 4:4:4 原画解码）==="
-if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ]; then
-    if command -v brew >/dev/null 2>&1; then
-        echo "正在通过 Homebrew 安装 ffmpeg..."
-        brew install ffmpeg
-    else
-        echo "提示：未检测到 Homebrew/ffmpeg。你仍可立即使用 100% 无损 RGB 模式；"
-        echo "如需 HEVC/H.264 4:4:4 视频流，建议安装: brew install ffmpeg"
-    fi
+echo "=== [2/4] 检查可选的应用内 FFmpeg ==="
+if [ -n "${PRISMDESK_FFMPEG:-}" ]; then
+    test -f "$PRISMDESK_FFMPEG" && test -x "$PRISMDESK_FFMPEG" || {
+        echo "请提供独立可执行的 macOS FFmpeg 文件" >&2
+        exit 1
+    }
+    codesign --verify --strict "$PRISMDESK_FFMPEG"
+else
+    echo "未指定 PRISMDESK_FFMPEG。应用仍支持原生 HEVC 和无损 RGB。"
 fi
 
 echo "=== [3/4] 编译原生 macOS Release 客户端与被控端 (Metal + Retina + CoreGraphics) ==="
@@ -38,6 +38,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/target/release/PrismDesk" "$APP_DIR/Contents/MacOS/PrismDesk"
 cp "$ROOT_DIR/target/release/prism-host" "$APP_DIR/Contents/MacOS/prism-host"
 chmod +x "$APP_DIR/Contents/MacOS/PrismDesk" "$APP_DIR/Contents/MacOS/prism-host"
+if [ -n "${PRISMDESK_FFMPEG:-}" ]; then
+    /usr/bin/ditto "$PRISMDESK_FFMPEG" "$APP_DIR/Contents/MacOS/ffmpeg"
+fi
 
 if [ -f "$ROOT_DIR/assets/prismdesk.png" ] && command -v iconutil >/dev/null 2>&1; then
     ICONSET="$ROOT_DIR/dist/PrismDesk.iconset"

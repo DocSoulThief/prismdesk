@@ -183,6 +183,9 @@ impl TestPatternCapturer {
 }
 
 #[cfg(windows)]
+pub(crate) use dxgi_impl::ddagrab_output_index;
+
+#[cfg(windows)]
 mod dxgi_impl {
     use anyhow::{anyhow, Context, Result};
     use prism_proto::DirtyRect;
@@ -201,6 +204,25 @@ mod dxgi_impl {
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
         DXGI_OUTDUPL_MOVE_RECT,
     };
+
+    // ddagrab indexes outputs on its default adapter, not the system-wide
+    // EnumDisplayDevices list. Other adapters require our native DXGI path.
+    pub(crate) fn ddagrab_output_index(monitor: u32) -> Result<u32> {
+        let name = crate::display::find_active_device_name(monitor)
+            .ok_or_else(|| anyhow!("Monitor {monitor} is unavailable"))?;
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let adapter = factory.EnumAdapters1(0)?;
+            let mut index = 0;
+            while let Ok(output) = adapter.EnumOutputs(index) {
+                if output.GetDesc()?.DeviceName.as_slice() == name.as_slice() {
+                    return Ok(index);
+                }
+                index += 1;
+            }
+        }
+        anyhow::bail!("Monitor {monitor} is not on the default adapter")
+    }
 
     pub struct DxgiCapturer {
         monitor_index: u32,
@@ -240,7 +262,8 @@ mod dxgi_impl {
                 let factory: IDXGIFactory1 =
                     CreateDXGIFactory1().context("CreateDXGIFactory1")?;
 
-                let mut current_output_idx = 0u32;
+                let device_name = crate::display::find_active_device_name(monitor_index)
+                    .ok_or_else(|| anyhow!("Monitor {monitor_index} is unavailable"))?;
                 let mut adapter_idx = 0u32;
                 let mut chosen: Option<(IDXGIAdapter1, IDXGIOutput1, u32, u32)> = None;
 
@@ -251,12 +274,11 @@ mod dxgi_impl {
                         let rect = desc.DesktopCoordinates;
                         let w = (rect.right - rect.left).unsigned_abs();
                         let h = (rect.bottom - rect.top).unsigned_abs();
-                        if current_output_idx == monitor_index {
+                        if desc.DeviceName.as_slice() == device_name.as_slice() {
                             let output1: IDXGIOutput1 = output.cast()?;
                             chosen = Some((adapter.clone(), output1, w, h));
                             break;
                         }
-                        current_output_idx += 1;
                         out_idx += 1;
                     }
                     if chosen.is_some() {
@@ -266,7 +288,7 @@ mod dxgi_impl {
                 }
 
                 let (adapter, output1, width, height) = chosen.ok_or_else(|| {
-                    anyhow!("Monitor index {monitor_index} not found (total outputs: {current_output_idx})")
+                    anyhow!("Monitor {monitor_index} has no matching DXGI output")
                 })?;
 
                 let mut device = None;
@@ -488,15 +510,10 @@ mod gdi_impl {
     use anyhow::{anyhow, Result};
     use std::ffi::c_void;
     use tracing::info;
-    use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayDevicesW,
-        EnumDisplaySettingsW, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, CAPTUREBLT, DEVMODEW, DIB_RGB_COLORS, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
-        ENUM_CURRENT_SETTINGS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP,
+        HDC, HGDIOBJ, SRCCOPY,
     };
 
     /// High-speed reusable GDI DIBSection desktop capturer.
@@ -516,7 +533,9 @@ mod gdi_impl {
 
     impl GdiCapturer {
         pub fn new(monitor_index: u32) -> Result<Self> {
-            let (origin_x, origin_y, width, height) = find_monitor_rect(monitor_index);
+            let (origin_x, origin_y, width, height) =
+                crate::display::monitor_rect(monitor_index)
+                    .ok_or_else(|| anyhow!("Monitor {monitor_index} is unavailable"))?;
             unsafe {
                 let screen_dc = GetDC(None);
                 if screen_dc.is_invalid() {
@@ -607,45 +626,6 @@ mod gdi_impl {
         }
     }
 
-    fn find_monitor_rect(monitor_index: u32) -> (i32, i32, u32, u32) {
-        let mut dev_idx = 0u32;
-        let mut active_idx = 0u32;
-        unsafe {
-            loop {
-                let mut dd = DISPLAY_DEVICEW {
-                    cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-                    ..Default::default()
-                };
-                if !EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
-                    break;
-                }
-                dev_idx += 1;
-                if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0 {
-                    continue;
-                }
-                let mut dm = DEVMODEW {
-                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                    ..Default::default()
-                };
-                if EnumDisplaySettingsW(
-                    PCWSTR(dd.DeviceName.as_ptr()),
-                    ENUM_CURRENT_SETTINGS,
-                    &mut dm,
-                )
-                .as_bool()
-                {
-                    if active_idx == monitor_index {
-                        let pos = dm.Anonymous1.Anonymous2.dmPosition;
-                        return (pos.x, pos.y, dm.dmPelsWidth, dm.dmPelsHeight);
-                    }
-                    active_idx += 1;
-                }
-            }
-            let w = GetSystemMetrics(SM_CXSCREEN).max(640) as u32;
-            let h = GetSystemMetrics(SM_CYSCREEN).max(480) as u32;
-            (0, 0, w, h)
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -703,7 +683,7 @@ mod mac_impl {
                     "ScreenCaptureKit failed ({detail})"
                 ));
             }
-            tracing::info!(monitor_index, width = w, height = h, "Initialized macOS ScreenCaptureKit 60fps capturer");
+            tracing::info!(monitor_index, width = w, height = h, "Initialized macOS ScreenCaptureKit capturer");
             Ok(Self {
                 handle,
                 width: w,

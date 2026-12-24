@@ -3,7 +3,10 @@
 use crate::devices::{decode_pairing_code, encode_pairing_code, DeviceProbeStatus, SavedDevice};
 use crate::host_mgr::{HostServiceManager, HostUiConfig};
 use crate::icons;
-use crate::network::{ConnectionState, FileTransferProgress, RemoteDirState, TelemetryStats};
+use crate::network::{
+    ConnectionState, DisplayControl, FileTransferProgress, RemoteDirState, TelemetryStats,
+};
+use crate::renderer::ViewScaleMode;
 use crate::theme;
 use crate::{ConnectMode, NavTab, UiForm};
 use egui::{Align2, Color32, Margin, Pos2, Rect, RichText, Stroke, Vec2};
@@ -15,10 +18,12 @@ pub struct UiActions {
     pub connect: bool,
     pub disconnect: bool,
     pub apply_stream: bool,
+    pub remember_codec: bool,
     pub keyframe: bool,
     pub toggle_rel: Option<bool>,
     pub toggle_fs: bool,
-    pub toggle_pixel_1to1: Option<bool>,
+    pub view_mode: Option<ViewScaleMode>,
+    pub zoom_factor: Option<f32>,
     pub start_host: bool,
     pub stop_host: bool,
     pub open_firewall: bool,
@@ -65,7 +70,7 @@ pub struct UiViewState<'a> {
     pub hovered_file_name: Option<&'a str>,
     pub hud_auto_collapsed: bool,
     pub hud_hovered_now: &'a mut bool,
-    pub viewport_1to1_norm: Option<(f32, f32, f32, f32)>,
+    pub cropped_viewport: Option<(f32, f32, f32, f32)>,
 }
 
 pub fn render_ui(ctx: &egui::Context, st: &mut UiViewState<'_>) -> UiActions {
@@ -80,6 +85,7 @@ pub fn render_ui(ctx: &egui::Context, st: &mut UiViewState<'_>) -> UiActions {
             active_codec,
             available_codecs,
             monitors,
+            display,
             audio_available,
         } => {
             render_floating_hud(
@@ -93,10 +99,11 @@ pub fn render_ui(ctx: &egui::Context, st: &mut UiViewState<'_>) -> UiActions {
                 *active_codec,
                 available_codecs,
                 monitors,
+                display,
                 *audio_available,
             );
-            if let Some((sx, sy, sw, sh)) = st.viewport_1to1_norm {
-                render_1to1_minimap(ctx, sx, sy, sw, sh);
+            if let Some((sx, sy, sw, sh)) = st.cropped_viewport {
+                render_minimap(ctx, sx, sy, sw, sh);
             }
             if let Some(fname) = st.hovered_file_name {
                 render_file_drop_overlay(ctx, fname);
@@ -143,6 +150,43 @@ pub fn render_ui(ctx: &egui::Context, st: &mut UiViewState<'_>) -> UiActions {
     act
 }
 
+fn refresh_picker(ui: &mut egui::Ui, form: &mut UiForm, stats: Option<&TelemetryStats>) -> bool {
+    let previous = (form.adaptive_fps, form.target_fps);
+    let current = if form.adaptive_fps {
+        match stats {
+            Some(s) if s.refresh_supported && s.limit_fps > 0 => format!("动态 · {}", s.limit_fps),
+            Some(_) => "跟随屏幕".to_owned(),
+            None => "动态帧率".to_owned(),
+        }
+    } else {
+        format!("{} FPS", form.target_fps)
+    };
+    egui::ComboBox::from_id_salt("stream_refresh")
+        .width(if stats.is_some() { 86.0 } else { 180.0 })
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(form.adaptive_fps, "动态帧率").clicked() {
+                form.adaptive_fps = true;
+            }
+            ui.weak("跟随本机屏幕，最高 144 FPS");
+            if stats.is_some_and(|s| !s.refresh_supported) {
+                ui.weak("旧版主机不支持网络调帧");
+            } else {
+                ui.weak("静止时减少传输，网络拥塞时自动降帧");
+            }
+            ui.separator();
+            ui.weak("手动帧率上限");
+            for fps in [30u16, 60, 90, 120, 144] {
+                let selected = !form.adaptive_fps && form.target_fps == fps;
+                if ui.selectable_label(selected, format!("{fps} FPS")).clicked() {
+                    form.target_fps = fps;
+                    form.adaptive_fps = false;
+                }
+            }
+        });
+    previous != (form.adaptive_fps, form.target_fps)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_floating_hud(
     ctx: &egui::Context,
@@ -155,6 +199,7 @@ fn render_floating_hud(
     active_codec: VideoCodec,
     available_codecs: &[VideoCodec],
     monitors: &[prism_proto::MonitorInfo],
+    display: &DisplayControl,
     audio_available: bool,
 ) {
     if st.form.show_hud && !st.hud_auto_collapsed {
@@ -162,20 +207,20 @@ fn render_floating_hud(
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(10, 14, 23, 242))
+                    .fill(Color32::from_rgba_unmultiplied(24, 26, 32, 242))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(96, 130, 188, 95),
+                        Color32::from_rgba_unmultiplied(68, 74, 90, 140),
                     ))
-                    .rounding(egui::Rounding::same(18.0))
-                    .inner_margin(Margin::symmetric(14.0, 7.0))
+                    .rounding(egui::Rounding::same(20.0))
+                    .inner_margin(Margin::symmetric(14.0, 6.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // Glowing emerald dot + host name
+                            // Compact UU-style live status: green dot + host name + RTT/FPS
                             let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(12.0, 16.0), egui::Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(10.0, 16.0), egui::Sense::hover());
                             theme::paint_status_dot(ui.painter(), dot_rect.center(), true);
                             ui.label(
                                 RichText::new(host_name)
@@ -183,8 +228,6 @@ fn render_floating_hud(
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
                             );
-
-                            // Live telemetry compact pills
                             let rtt_color = if st.stats.rtt_ms <= 25.0 {
                                 theme::ACCENT_EMERALD
                             } else if st.stats.rtt_ms <= 70.0 {
@@ -192,121 +235,147 @@ fn render_floating_hud(
                             } else {
                                 theme::ACCENT_RED
                             };
-                            theme::pill_badge(
-                                ui,
-                                &format!("{:.0}ms", st.stats.rtt_ms),
-                                rtt_color,
-                                Color32::from_rgb(18, 26, 40),
-                            );
-                            theme::pill_badge(
-                                ui,
-                                &format!("{:.0} FPS", st.stats.decode_fps),
-                                theme::TEXT_PRIMARY,
-                                Color32::from_rgb(18, 26, 40),
-                            );
-                            let bitrate = st.stats.bitrate_kbps as f32 / 1000.0;
-                            let video_status = match st.stats.encode_ms {
-                                Some(ms) => format!("{bitrate:.1}M · 编{ms:.1}ms"),
-                                None => format!("{bitrate:.1}M"),
-                            };
-                            theme::pill_badge(
-                                ui,
-                                &video_status,
-                                theme::TEXT_SECONDARY,
-                                Color32::from_rgb(18, 26, 40),
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0}ms · {:.0}fps",
+                                    st.stats.rtt_ms, st.stats.present_fps
+                                ))
+                                .size(11.5)
+                                .monospace()
+                                .color(rtt_color),
                             );
 
                             ui.separator();
 
-                            // Live FPS switcher
-                            egui::ComboBox::from_id_salt("hud_fps")
-                                .width(64.0)
-                                .selected_text(format!("{}Hz", st.form.target_fps))
-                                .show_ui(ui, |ui| {
-                                    for fps in [30u16, 60, 120, 144] {
+                            // UU-style simplified Quality & Display menu (3 human presets + FPS + Scale)
+                            ui.menu_button("画质", |ui| {
+                                ui.set_min_width(210.0);
+                                ui.label(
+                                    RichText::new("画面模式")
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                let pick_444 = available_codecs
+                                    .iter()
+                                    .copied()
+                                    .find(|c| matches!(c, VideoCodec::Hevc444 | VideoCodec::H264_444));
+
+                                if available_codecs.contains(&VideoCodec::HevcHardware) {
+                                    let sel = st.form.codec == VideoCodec::HevcHardware;
+                                    if ui
+                                        .selectable_label(sel, "流畅高刷（推荐 · 硬件低延迟）")
+                                        .clicked()
+                                    {
+                                        st.form.codec = VideoCodec::HevcHardware;
+                                        act.remember_codec = true;
+                                        act.apply_stream = true;
+                                    }
+                                }
+                                if let Some(c444) = pick_444 {
+                                    let sel = matches!(
+                                        st.form.codec,
+                                        VideoCodec::Hevc444 | VideoCodec::H264_444
+                                    );
+                                    if ui
+                                        .selectable_label(sel, "清晰原画（4:4:4 · 彩色小字锐利）")
+                                        .clicked()
+                                    {
+                                        st.form.codec = c444;
+                                        act.remember_codec = true;
+                                        act.apply_stream = true;
+                                    }
+                                }
+                                if available_codecs.contains(&VideoCodec::LosslessRgbTile) {
+                                    let sel = st.form.codec == VideoCodec::LosslessRgbTile;
+                                    if ui
+                                        .selectable_label(sel, "无损原色（100% RGB）")
+                                        .clicked()
+                                    {
+                                        st.form.codec = VideoCodec::LosslessRgbTile;
+                                        act.remember_codec = true;
+                                        act.apply_stream = true;
+                                    }
+                                }
+
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("帧率")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    if refresh_picker(ui, st.form, Some(st.stats)) {
+                                        act.apply_stream = true;
+                                    }
+                                });
+
+                                ui.separator();
+                                render_display_menu(ui, act, st.form.view.mode, display);
+
+                                // Tuck all developer telemetry & advanced tuning inside a collapsed section
+                                ui.separator();
+                                ui.collapsing("详细统计与高级", |ui| {
+                                    let actual_w = if st.stats.frame_width > 0 {
+                                        st.stats.frame_width
+                                    } else {
+                                        screen_width
+                                    };
+                                    let actual_h = if st.stats.frame_height > 0 {
+                                        st.stats.frame_height
+                                    } else {
+                                        screen_height
+                                    };
+                                    ui.label(format!("{actual_w}×{actual_h} · {transport_str}"));
+                                    if !st.stats.pixel_format.is_empty() {
+                                        ui.weak(format!(
+                                            "{} · {}",
+                                            st.stats.pixel_format, st.stats.color_range
+                                        ));
+                                    }
+                                    ui.weak(format!(
+                                        "编码 {} · {:.1} Mbps",
+                                        active_codec.display_name(),
+                                        st.stats.bitrate_kbps as f32 / 1000.0
+                                    ));
+                                    ui.weak(format!(
+                                        "主机 {:.0} · 解码 {:.0} · 显示 {:.0} FPS",
+                                        st.stats.host_fps,
+                                        st.stats.decode_fps,
+                                        st.stats.present_fps
+                                    ));
+                                    if let Some(s) = st.stats.input_response {
+                                        ui.weak(format!(
+                                            "响应估计 P50 {:.0} / P95 {:.0} ms",
+                                            s.median_ms, s.p95_ms
+                                        ));
+                                    }
+                                    if let Some(ms) = st.stats.decode_to_present_ms {
+                                        ui.weak(format!("解码至显示 {ms:.1} ms"));
+                                    }
+                                    if active_codec != VideoCodec::LosslessRgbTile {
                                         if ui
-                                            .selectable_value(
-                                                &mut st.form.target_fps,
-                                                fps,
-                                                format!("{fps} FPS"),
+                                            .add(
+                                                egui::Slider::new(&mut st.form.bitrate_mbps, 4..=150)
+                                                    .text("码率")
+                                                    .suffix(" M"),
                                             )
-                                            .changed()
+                                            .drag_stopped()
                                         {
                                             act.apply_stream = true;
                                         }
                                     }
+                                    if ui.button("刷新关键帧").clicked() {
+                                        act.keyframe = true;
+                                        ui.close_menu();
+                                    }
                                 });
-
-                            // Quality / Codec / Bitrate popup menu
-                            ui.menu_button("画质", |ui| {
-                                let actual_w = if st.stats.frame_width > 0 { st.stats.frame_width } else { screen_width };
-                                let actual_h = if st.stats.frame_height > 0 { st.stats.frame_height } else { screen_height };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{actual_w}×{actual_h} · {transport_str}"
-                                    ))
-                                    .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                                );
-                                if !st.stats.pixel_format.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "格式: {} · 色彩范围: {}",
-                                            st.stats.pixel_format, st.stats.color_range
-                                        ))
-                                        .size(11.0)
-                                        .color(theme::TEXT_SECONDARY),
-                                    );
-                                }
-                                if ui
-                                    .checkbox(&mut st.form.pixel_1to1, "物理像素 1:1 查看 (F8)")
-                                    .changed()
-                                {
-                                    act.toggle_pixel_1to1 = Some(st.form.pixel_1to1);
-                                }
-                                if let Some(ms) = st.stats.first_decode_ms {
-                                    ui.label(format!("首帧解码 {ms:.1} ms"));
-                                }
-                                if let Some(ms) = st.stats.decode_to_present_ms {
-                                    ui.label(format!("解码完成至提交显示 {ms:.1} ms"));
-                                }
-                                if let Some(ms) = st.stats.capture_ms {
-                                    ui.label(format!("主机采集 {ms:.1} ms"));
-                                }
-                                ui.separator();
-                                for &c in available_codecs {
-                                    if ui
-                                        .selectable_value(&mut st.form.codec, c, c.display_name())
-                                        .changed()
-                                    {
-                                        act.apply_stream = true;
-                                    }
-                                }
-                                if active_codec != VideoCodec::LosslessRgbTile {
-                                    ui.separator();
-                                    ui.label("码率上限 (Mbps)");
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut st.form.bitrate_mbps, 4..=100)
-                                                .suffix(" M"),
-                                        )
-                                        .drag_stopped()
-                                    {
-                                        act.apply_stream = true;
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("刷新关键帧 (IDR)").clicked() {
-                                    act.keyframe = true;
-                                    ui.close_menu();
-                                }
                             });
 
-                            // Display / Monitor / Resolution menu
-                            ui.menu_button("显示", |ui| {
+                            // Clean Control & Monitor menu
+                            ui.menu_button("操作", |ui| {
                                 if monitors.len() > 1 {
                                     ui.label(
-                                        RichText::new("切换显示器")
+                                        RichText::new("切换屏幕")
                                             .size(11.5)
                                             .color(theme::TEXT_SECONDARY),
                                     );
@@ -325,30 +394,6 @@ fn render_floating_hud(
                                     }
                                     ui.separator();
                                 }
-                                if ui.button("适配本机屏幕比例（无黑边铺满）").clicked() {
-                                    act.fit_client_res = true;
-                                    ui.close_menu();
-                                }
-                                if ui.button("还原主机原分辨率").clicked() {
-                                    act.set_res = Some((0, 0, 0));
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                for (label, w, h, hz) in [
-                                    ("Mac 16:10 (2560×1600)", 2560, 1600, 60),
-                                    ("Mac 16:10 (1920×1200)", 1920, 1200, 60),
-                                    ("2K 高刷 (2560×1440)", 2560, 1440, 120),
-                                    ("1080p 流畅 (1920×1080)", 1920, 1080, 60),
-                                ] {
-                                    if ui.button(label).clicked() {
-                                        act.set_res = Some((w, h, hz));
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-
-                            // Hotkeys & Control menu
-                            ui.menu_button("操控", |ui| {
                                 if ui.button("显示桌面 (Win + D)").clicked() {
                                     act.combo = Some(1);
                                     ui.close_menu();
@@ -357,32 +402,28 @@ fn render_floating_hud(
                                     act.combo = Some(2);
                                     ui.close_menu();
                                 }
-                                if ui.button("任务管理器 (Ctrl+Shift+Esc)").clicked() {
+                                if ui.button("任务管理器").clicked() {
                                     act.combo = Some(3);
                                     ui.close_menu();
                                 }
-                                if ui.button("多任务视图 (Win + Tab)").clicked() {
-                                    act.combo = Some(4);
-                                    ui.close_menu();
-                                }
-                                if ui.button("系统截屏 (Win + Shift + S)").clicked() {
-                                    act.combo = Some(5);
-                                    ui.close_menu();
-                                }
-                                if ui.button("锁定主机 (Win + L)").clicked() {
+                                if ui.button("锁定远端屏幕").clicked() {
                                     act.combo = Some(6);
                                     ui.close_menu();
                                 }
                                 ui.separator();
                                 if ui
-                                    .checkbox(&mut st.form.relative_mouse, "游戏鼠标模式 (锁定光标)")
+                                    .checkbox(&mut st.form.relative_mouse, "游戏鼠标模式")
                                     .changed()
                                 {
                                     act.toggle_rel = Some(st.form.relative_mouse);
                                 }
-                                ui.checkbox(&mut st.form.swap_cmd_ctrl, "Mac 键位 (Command ↔ Ctrl)");
+                                ui.checkbox(
+                                    &mut st.form.hide_local_cursor,
+                                    "隐藏本地光标 (F7)",
+                                );
+                                ui.checkbox(&mut st.form.swap_cmd_ctrl, "Mac 键位 (Cmd ↔ Ctrl)");
                                 if ui
-                                    .checkbox(&mut st.form.privacy_screen, "主机防窥黑屏")
+                                    .checkbox(&mut st.form.privacy_screen, "防窥黑屏")
                                     .changed()
                                 {
                                     act.set_privacy = Some(st.form.privacy_screen);
@@ -391,7 +432,7 @@ fn render_floating_hud(
 
                             if ui
                                 .button(if *st.show_file_mgr { "文件 · 开" } else { "文件" })
-                                .on_hover_text("双向文件管理与大文件传输")
+                                .on_hover_text("双向文件传输")
                                 .clicked()
                             {
                                 *st.show_file_mgr = !*st.show_file_mgr;
@@ -405,7 +446,7 @@ fn render_floating_hud(
                                 if theme::icon_pill_button(
                                     ui,
                                     Vec2::new(28.0, 26.0),
-                                    if muted { "取消静音" } else { "静音主机音频" },
+                                    if muted { "取消静音" } else { "静音" },
                                     move |p, r, c| icons::paint_speaker_icon(p, r, c, muted),
                                 )
                                 .clicked()
@@ -415,37 +456,16 @@ fn render_floating_hud(
                                 }
                             }
 
-                            let is_1to1 = st.form.pixel_1to1;
-                            if ui
-                                .button(if is_1to1 { "1:1 · 开" } else { "1:1" })
-                                .on_hover_text("切换物理像素 1:1 查看模式 (F8)，小字/表格零缩放模糊")
-                                .clicked()
-                            {
-                                st.form.pixel_1to1 = !st.form.pixel_1to1;
-                                act.toggle_pixel_1to1 = Some(st.form.pixel_1to1);
-                            }
-
                             let is_fs = st.form.fullscreen;
                             if theme::icon_pill_button(
                                 ui,
                                 Vec2::new(28.0, 26.0),
-                                if is_fs { "退出全屏" } else { "全屏显示" },
+                                if is_fs { "退出全屏" } else { "全屏" },
                                 move |p, r, c| icons::paint_fullscreen_icon(p, r, c, is_fs),
                             )
                             .clicked()
                             {
                                 act.toggle_fs = true;
-                            }
-
-                            if theme::icon_pill_button(
-                                ui,
-                                Vec2::new(26.0, 26.0),
-                                "收起悬浮条 (F9)",
-                                |p, r, c| icons::paint_chevron_icon(p, r, c, true),
-                            )
-                            .clicked()
-                            {
-                                st.form.show_hud = false;
                             }
 
                             if ui.add(theme::danger_button("断开", Vec2::new(50.0, 26.0))).clicked() {
@@ -501,7 +521,90 @@ fn render_floating_hud(
     }
 }
 
-fn render_1to1_minimap(ctx: &egui::Context, sx: f32, sy: f32, sw: f32, sh: f32) {
+fn render_display_menu(
+    ui: &mut egui::Ui,
+    act: &mut UiActions,
+    view: ViewScaleMode,
+    display: &DisplayControl,
+) {
+    ui.label("本地画面");
+    for (mode, label) in [
+        (ViewScaleMode::Fit, "完整显示"),
+        (ViewScaleMode::Fill, "铺满窗口（裁切边缘）"),
+        (ViewScaleMode::Pixel1To1, "物理像素 1:1  (F8)"),
+    ] {
+        if ui.selectable_label(view == mode, label).clicked() {
+            act.view_mode = Some(mode);
+            ui.close_menu();
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui.button("缩小").clicked() {
+            act.zoom_factor = Some(0.8);
+        }
+        if ui.button("放大").clicked() {
+            act.zoom_factor = Some(1.25);
+        }
+        if let ViewScaleMode::Zoom(factor) = view {
+            ui.label(format!("{}%", (factor * 100.0).round() as u32));
+        }
+    });
+    #[cfg(target_os = "macos")]
+    ui.weak("也可用触控板捏合缩放");
+    ui.separator();
+    match display {
+        DisplayControl::Loading => {
+            ui.weak("正在读取主机显示模式…");
+            return;
+        }
+        DisplayControl::Ready(options) if options.supported.is_empty() => {
+            ui.weak("本次连接仅支持本地缩放");
+            return;
+        }
+        DisplayControl::Ready(options) => {
+            ui.label("主机分辨率");
+            if ui.button("按本机屏幕比例匹配").clicked() {
+                act.fit_client_res = true;
+                ui.close_menu();
+            }
+            egui::ScrollArea::vertical()
+                .max_height(175.0)
+                .show(ui, |ui| {
+                    for &mode in &options.supported {
+                        let label =
+                            format!("{}×{} · {} Hz", mode.width, mode.height, mode.refresh_hz);
+                        if ui
+                            .selectable_label(options.current == Some(mode), label)
+                            .clicked()
+                        {
+                            act.set_res = Some((mode.width, mode.height, mode.refresh_hz));
+                            ui.close_menu();
+                        }
+                    }
+                });
+        }
+        DisplayControl::Legacy => {
+            ui.weak("旧版主机 · 手动选择分辨率");
+            for (width, height, hz) in [
+                (2560, 1600, 60),
+                (1920, 1200, 60),
+                (2560, 1440, 120),
+                (1920, 1080, 60),
+            ] {
+                if ui.button(format!("{width}×{height} · {hz} Hz")).clicked() {
+                    act.set_res = Some((width, height, hz));
+                    ui.close_menu();
+                }
+            }
+        }
+    }
+    if ui.button("还原主机原分辨率").clicked() {
+        act.set_res = Some((0, 0, 0));
+        ui.close_menu();
+    }
+}
+
+fn render_minimap(ctx: &egui::Context, sx: f32, sy: f32, sw: f32, sh: f32) {
     egui::Area::new(egui::Id::new("prism_1to1_minimap"))
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
         .interactable(false)
@@ -540,7 +643,7 @@ fn render_1to1_minimap(ctx: &egui::Context, sx: f32, sy: f32, sw: f32, sh: f32) 
                         Stroke::new(1.5_f32, theme::ACCENT_CYAN),
                     );
                     ui.label(
-                        RichText::new("1:1 原像素 · 移至边缘平移")
+                        RichText::new("移至画面边缘平移")
                             .size(9.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -872,53 +975,36 @@ fn format_file_size(bytes: u64) -> String {
 }
 
 fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut UiActions) {
-    // === Left Sidebar Navigation Rail ===
+    // === Left Sidebar Navigation Rail (UU Remote clean narrow rail) ===
     egui::SidePanel::left("prism_sidebar")
         .resizable(false)
-        .exact_width(216.0)
+        .exact_width(188.0)
         .frame(
             egui::Frame::none()
                 .fill(theme::BG_SIDEBAR)
                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                .inner_margin(Margin::symmetric(14.0, 20.0)),
+                .inner_margin(Margin::symmetric(12.0, 18.0)),
         )
         .show(ctx, |ui| {
-            // Brand Header with custom geometric vector prism logo
+            // Minimal Brand Header
             ui.horizontal(|ui| {
                 let (logo_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(34.0, 34.0), egui::Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::hover());
                 icons::paint_prism_logo(ui.painter(), logo_rect);
                 ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            RichText::new("PrismDesk")
-                                .size(17.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        theme::pill_badge(
-                            ui,
-                            "v1.0",
-                            theme::ACCENT_CYAN,
-                            Color32::from_rgba_unmultiplied(14, 48, 72, 220),
-                        );
-                    });
-                    ui.label(
-                        RichText::new("4:4:4 超低延迟远控")
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
+                ui.label(
+                    RichText::new("PrismDesk")
+                        .size(16.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
             });
 
-            ui.add_space(24.0);
+            ui.add_space(22.0);
 
             if theme::nav_item_vector(
                 ui,
-                "我的设备",
+                "远程控制",
                 *st.active_tab == NavTab::Devices,
                 icons::paint_monitor_icon,
             )
@@ -926,7 +1012,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
             {
                 *st.active_tab = NavTab::Devices;
             }
-            ui.add_space(5.0);
+            ui.add_space(4.0);
             if theme::nav_item_vector(
                 ui,
                 "本机被控",
@@ -937,7 +1023,7 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
             {
                 *st.active_tab = NavTab::Host;
             }
-            ui.add_space(5.0);
+            ui.add_space(4.0);
             if theme::nav_item_vector(
                 ui,
                 "偏好设置",
@@ -949,51 +1035,29 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
                 *st.active_tab = NavTab::Settings;
             }
 
-            // Bottom Frosted Status Card inside sidebar
+            // Minimal Bottom Host Status Pill
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 egui::Frame::none()
                     .fill(theme::BG_CARD)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .rounding(egui::Rounding::same(12.0))
-                    .inner_margin(Margin::same(12.0))
+                    .rounding(egui::Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(10.0, 9.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let online = st.host_mgr.running;
                         let (txt, col) = if online {
-                            ("被控服务运行中", theme::ACCENT_EMERALD)
-                        } else if cfg!(target_os = "macos") {
-                            ("VideoToolbox 就绪", theme::ACCENT_CYAN)
+                            ("本机可被远控", theme::ACCENT_EMERALD)
                         } else {
-                            ("被控服务未启动", theme::TEXT_MUTED)
+                            ("被控未开启", theme::TEXT_MUTED)
                         };
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(
-                                Vec2::new(12.0, 14.0),
+                                Vec2::new(10.0, 14.0),
                                 egui::Sense::hover(),
                             );
-                            theme::paint_status_dot(
-                                ui.painter(),
-                                r.center(),
-                                online || cfg!(target_os = "macos"),
-                            );
+                            theme::paint_status_dot(ui.painter(), r.center(), online);
                             ui.label(RichText::new(txt).size(12.0).strong().color(col));
                         });
-                        if let Some(ref ts) = st.host_mgr.tailscale_ip {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!("Tailscale · {ts}"))
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        } else if cfg!(target_os = "macos") {
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new("双端互控 · Metal 硬解")
-                                    .size(11.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-                        }
                     });
             });
         });
@@ -1016,24 +1080,16 @@ fn render_main_shell(ctx: &egui::Context, st: &mut UiViewState<'_>, act: &mut Ui
 }
 
 fn render_devices_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiActions) {
-    // Top Header Bar
+    // Top Header Bar (UU Remote clean header)
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(
-                RichText::new("我的设备")
-                    .size(25.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            ui.label(
-                RichText::new("双线自动竞速（局域网 / Tailscale），点击卡片一秒直达高刷桌面")
-                    .size(13.0)
-                    .color(theme::TEXT_SECONDARY),
-            );
-        });
+        ui.label(
+            RichText::new("我的设备")
+                .size(22.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::gradient_cta_button(ui, "+ 添加设备", Vec2::new(114.0, 36.0), false, true)
+            if theme::gradient_cta_button(ui, "+ 添加设备", Vec2::new(108.0, 34.0), false, true)
                 .clicked()
             {
                 *st.show_add_device = !*st.show_add_device;
@@ -1295,12 +1351,8 @@ fn render_devices_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut UiA
                         });
                     ui.end_row();
 
-                    ui.label(RichText::new("目标刷新率").color(theme::TEXT_SECONDARY));
-                    theme::segmented_u16(
-                        ui,
-                        &mut st.form.target_fps,
-                        &[(30, "30Hz"), (60, "60Hz"), (120, "120Hz"), (144, "144Hz")],
-                    );
+                    ui.label(RichText::new("串流帧率").color(theme::TEXT_SECONDARY));
+                    refresh_picker(ui, st.form, None);
                     ui.end_row();
                 });
 
@@ -1481,70 +1533,7 @@ fn render_poster_device_card(
                 status_col,
             );
 
-            // Overlay: Bottom-Left subtle Live Cover badge when real screenshot is shown
-            if thumb.is_some() {
-                let live_galley = ui.painter().layout_no_wrap(
-                    "实时画面封面".to_string(),
-                    egui::FontId::proportional(10.5),
-                    Color32::from_rgba_unmultiplied(210, 225, 248, 210),
-                );
-                let live_rect = Rect::from_min_size(
-                    Pos2::new(poster_rect.left() + 12.0, poster_rect.bottom() - 28.0),
-                    Vec2::new(live_galley.size().x + 14.0, 20.0),
-                );
-                ui.painter().rect_filled(
-                    live_rect,
-                    6.0,
-                    Color32::from_rgba_unmultiplied(9, 13, 22, 180),
-                );
-                ui.painter().galley(
-                    Pos2::new(
-                        live_rect.left() + 7.0,
-                        live_rect.center().y - live_galley.size().y * 0.5,
-                    ),
-                    live_galley,
-                    Color32::from_rgba_unmultiplied(210, 225, 248, 210),
-                );
-            }
-
-            // Overlay: Bottom-Right Spec Pill (e.g. 60Hz · 15M · HEVC)
-            let short_codec = match dev.codec {
-                VideoCodec::HevcHardware => "HEVC",
-                VideoCodec::Hevc444 => "HEVC 4:4:4",
-                VideoCodec::H264_444 => "H.264 4:4:4",
-                VideoCodec::LosslessRgbTile => "无损 RGB",
-            };
-            let spec_text = format!("{}Hz · {}M · {}", dev.target_fps, dev.bitrate_mbps, short_codec);
-            let spec_galley = ui.painter().layout_no_wrap(
-                spec_text,
-                egui::FontId::proportional(11.0),
-                Color32::from_rgb(186, 214, 255),
-            );
-            let spec_w = spec_galley.size().x + 16.0;
-            let spec_rect = Rect::from_min_size(
-                Pos2::new(poster_rect.right() - spec_w - 12.0, poster_rect.bottom() - 28.0),
-                Vec2::new(spec_w, 20.0),
-            );
-            ui.painter().rect_filled(
-                spec_rect,
-                6.0,
-                Color32::from_rgba_unmultiplied(9, 13, 22, 205),
-            );
-            ui.painter().rect_stroke(
-                spec_rect,
-                6.0,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 75)),
-            );
-            ui.painter().galley(
-                Pos2::new(
-                    spec_rect.left() + 8.0,
-                    spec_rect.center().y - spec_galley.size().y * 0.5,
-                ),
-                spec_galley,
-                Color32::from_rgb(186, 214, 255),
-            );
-
-            // Overlay: Top-Right Crisp Vector Edit & Delete Pill Buttons
+            // Clean UU-style poster: only keep minimal top-left status dot + top-right edit/delete
             let actions_rect = Rect::from_min_size(
                 Pos2::new(poster_rect.right() - 68.0, poster_rect.top() + 11.0),
                 Vec2::new(56.0, 26.0),
@@ -1575,61 +1564,39 @@ fn render_poster_device_card(
                 });
             });
 
-            // === Part 2: Clean Card Body ===
+            // === Part 2: Ultra-Clean UU Remote Card Footer (Device Name + Enter Desktop CTA) ===
             egui::Frame::none()
-                .inner_margin(Margin::same(16.0))
+                .inner_margin(Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&dev.name)
-                                .size(16.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        if !dev.backup_addr.trim().is_empty() {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                theme::pill_badge(
-                                    ui,
-                                    "双线竞速",
-                                    theme::ACCENT_CYAN,
-                                    Color32::from_rgba_unmultiplied(14, 48, 72, 215),
-                                );
-                            });
-                        }
-                    });
-
-                    let route_text = if !dev.backup_addr.trim().is_empty() {
-                        format!("{}  /  {}", dev.direct_addr, dev.backup_addr)
+                    let route_tip = if !dev.backup_addr.trim().is_empty() {
+                        format!("主地址: {}\n备用地址: {}", dev.direct_addr, dev.backup_addr)
                     } else if dev.is_direct {
                         dev.direct_addr.clone()
                     } else {
-                        format!("设备 ID · {}", dev.peer_id)
+                        format!("设备 ID: {}", dev.peer_id)
                     };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(route_text)
-                                .size(11.5)
-                                .monospace()
-                                .color(theme::TEXT_MUTED),
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&dev.name)
+                                .size(15.5)
+                                .strong()
+                                .color(Color32::WHITE),
                         )
-                        .truncate(),
-                    );
-
-                    ui.add_space(4.0);
-
-                    if theme::gradient_cta_button(
-                        ui,
-                        "连接桌面",
-                        Vec2::new(ui.available_width(), 40.0),
-                        true,
-                        !is_connecting,
-                    )
-                    .clicked()
-                    {
-                        act.connect_card = Some(idx);
-                    }
+                        .on_hover_text(route_tip);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::gradient_cta_button(
+                                ui,
+                                "进入桌面",
+                                Vec2::new(98.0, 34.0),
+                                false,
+                                !is_connecting,
+                            )
+                            .clicked()
+                            {
+                                act.connect_card = Some(idx);
+                            }
+                        });
+                    });
                 });
         });
 
@@ -2104,20 +2071,24 @@ fn render_settings_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut Ui
                 ui.end_row();
 
                 ui.label(RichText::new("码率上限").size(13.0).color(theme::TEXT_SECONDARY));
-                ui.add(egui::Slider::new(&mut st.form.bitrate_mbps, 4..=100).suffix(" Mbps"));
+                ui.add(egui::Slider::new(&mut st.form.bitrate_mbps, 4..=150).suffix(" Mbps"));
                 ui.end_row();
 
-                ui.label(RichText::new("目标刷新率").size(13.0).color(theme::TEXT_SECONDARY));
-                theme::segmented_u16(
+                ui.label(RichText::new("串流帧率").size(13.0).color(theme::TEXT_SECONDARY));
+                let mut rate = if st.form.adaptive_fps { 0 } else { st.form.target_fps };
+                if theme::segmented_u16(
                     ui,
-                    &mut st.form.target_fps,
-                    &[
-                        (30, "30 FPS"),
-                        (60, "60 FPS"),
-                        (120, "120 FPS"),
-                        (144, "144 FPS"),
-                    ],
-                );
+                    &mut rate,
+                    &[(0, "动态"), (30, "30"), (60, "60"), (90, "90"), (120, "120"), (144, "144")],
+                ) {
+                    st.form.adaptive_fps = rate == 0;
+                    if rate != 0 {
+                        st.form.target_fps = rate;
+                    }
+                }
+                ui.end_row();
+                ui.label("");
+                ui.weak("动态模式跟随本机屏幕和网络状况，最高 144 FPS");
                 ui.end_row();
             });
     });
@@ -2157,7 +2128,7 @@ fn render_settings_tab(ui: &mut egui::Ui, st: &mut UiViewState<'_>, act: &mut Ui
         theme::setting_toggle_row(
             ui,
             "连接时自动适配本机屏幕分辨率",
-            "自动调整主机分辨率消除黑边，断开会话后瞬间还原主机原分辨率",
+            "从主机支持的分辨率中匹配本机屏幕比例，断开后还原。",
             &mut st.form.auto_fit_resolution,
         );
     });

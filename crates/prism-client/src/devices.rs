@@ -23,10 +23,17 @@ pub struct SavedDevice {
     pub codec: VideoCodec,
     pub bitrate_mbps: u32,
     pub target_fps: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_fps: Option<bool>,
     pub force_relay: bool,
 }
 
 impl SavedDevice {
+    pub fn uses_adaptive_fps(&self) -> bool {
+        // Older releases stored 60 for the default. Keep non-default manual choices.
+        self.adaptive_fps.unwrap_or(self.target_fps == 60)
+    }
+
     /// Return all unique non-empty direct candidate addresses for racing/probing.
     pub fn candidate_addrs(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -265,6 +272,7 @@ pub fn decode_pairing_code(code: &str) -> Option<SavedDevice> {
         },
         bitrate_mbps: 15,
         target_fps: 60,
+        adaptive_fps: Some(true),
         force_relay: false,
     })
 }
@@ -340,10 +348,27 @@ fn thumb_path(key: &str) -> PathBuf {
 /// Downscale a live decoded remote desktop frame to a crisp ~480px-wide RGBA thumbnail
 /// and persist it as a compact Zstd-compressed `.pthumb` file (zero extra dependencies).
 pub fn save_thumbnail_from_frame(key: &str, frame: &DecodedFrame) -> Option<(usize, usize, Vec<u8>)> {
+    #[cfg(target_os = "macos")]
+    if let DecodedFrame::MetalSurface(pb) = frame {
+        let bgra = pb.copy_bgra();
+        if bgra.is_empty() {
+            return None;
+        }
+        return save_thumbnail_from_frame(
+            key,
+            &DecodedFrame::Bgra8 {
+                width: pb.width,
+                height: pb.height,
+                bgra,
+            },
+        );
+    }
     let (src_w, src_h) = match frame {
         DecodedFrame::Yuv444 { width, height, .. }
         | DecodedFrame::Rgba8 { width, height, .. }
         | DecodedFrame::Bgra8 { width, height, .. } => (*width as usize, *height as usize),
+        #[cfg(target_os = "macos")]
+        DecodedFrame::MetalSurface(_) => unreachable!(),
     };
     if src_w < 16 || src_h < 16 {
         return None;
@@ -411,6 +436,8 @@ fn sample_rgb(frame: &DecodedFrame, stride: usize, x: usize, y: usize) -> (u8, u
                 (0, 0, 0)
             }
         }
+        #[cfg(target_os = "macos")]
+        DecodedFrame::MetalSurface(_) => (0, 0, 0),
         DecodedFrame::Yuv444 { y, u, v, .. } => {
             if idx >= y.len() || idx >= u.len() || idx >= v.len() {
                 return (0, 0, 0);

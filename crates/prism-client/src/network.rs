@@ -1,5 +1,6 @@
 use crate::audio::AudioPlayer;
 use crate::decoder::{DecodedFrame, VideoDecoderEngine};
+use crate::response::{ResponseTimes, ResponseTracker, INPUT_PROBE};
 use anyhow::Result;
 use parking_lot::Mutex;
 use prism_net::{
@@ -7,9 +8,9 @@ use prism_net::{
     write_control, ConnectTarget, UniStreamItem,
 };
 use prism_proto::{
-    hash_password, AuthRequest, ControlMessage, CursorShapeKind, EncodedFrame, FrameReassembler,
-    InputEvent, MonitorInfo, ReassembleResult, RemoteFileEntry, StreamConfig, TransportMode,
-    VideoCodec,
+    hash_password, AuthRequest, ControlMessage, CursorShapeKind, DisplayModes, EncodedFrame,
+    FrameReassembler, InputEvent, MonitorInfo, ReassembleResult, RemoteFileEntry, StreamConfig,
+    TransportMode, VideoCodec,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+#[derive(Debug, Clone)]
+pub enum DisplayControl {
+    Legacy,
+    Loading,
+    Ready(Arc<DisplayModes>),
+}
 
 #[derive(Debug, Clone)]
 pub enum ConnectionState {
@@ -30,6 +38,7 @@ pub enum ConnectionState {
         active_codec: VideoCodec,
         available_codecs: Vec<VideoCodec>,
         monitors: Vec<MonitorInfo>,
+        display: DisplayControl,
         audio_available: bool,
     },
     Error(String),
@@ -40,10 +49,21 @@ pub struct TelemetryStats {
     pub rtt_ms: f32,
     pub host_fps: f32,
     pub decode_fps: f32,
+    pub present_fps: f32,
+    pub refresh_supported: bool,
+    pub max_fps: u16,
+    pub limit_fps: u16,
+    pub limit_kbps: u32,
+    rate_since: Option<Instant>,
+    decoded: u32,
+    presented: u32,
     pub bitrate_kbps: u32,
     pub capture_ms: Option<f32>,
     pub encode_ms: Option<f32>,
     pub first_decode_ms: Option<f32>,
+    pub first_present_ms: Option<f32>,
+    connecting_since: Option<Instant>,
+    pub input_response: Option<ResponseTimes>,
     pub decode_to_present_ms: Option<f32>,
     pub frame_width: u32,
     pub frame_height: u32,
@@ -53,9 +73,36 @@ pub struct TelemetryStats {
     pub transport: Option<TransportMode>,
 }
 
+impl TelemetryStats {
+    // Count video submissions, not HUD repaints. Sample on the UI clock so
+    // both counters also reach zero while a desktop sends no new frames.
+    pub fn sample_rates(&mut self, now: Instant) -> bool {
+        let start = self.rate_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(*start);
+        if elapsed < Duration::from_secs(1) {
+            return false;
+        }
+        self.decode_fps = self.decoded as f32 / elapsed.as_secs_f32();
+        self.present_fps = self.presented as f32 / elapsed.as_secs_f32();
+        self.decoded = 0;
+        self.presented = 0;
+        *start = now;
+        true
+    }
+
+    pub fn presented(&mut self, decoded_at: Instant) {
+        self.presented += 1;
+        if let Some(start) = self.connecting_since.take() {
+            self.first_present_ms = Some(start.elapsed().as_secs_f32() * 1000.0);
+        }
+        self.decode_to_present_ms = Some(decoded_at.elapsed().as_secs_f32() * 1000.0);
+    }
+}
+
 pub struct ReadyFrame {
     pub frame: DecodedFrame,
     pub decoded_at: Instant,
+    pub host_us: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,6 +129,7 @@ pub struct FileTransferProgress {
 pub struct SharedSessionState {
     pub conn_state: Mutex<ConnectionState>,
     pub stats: Mutex<TelemetryStats>,
+    input_tracker: Mutex<ResponseTracker>,
     pub latest_frame: Mutex<Option<ReadyFrame>>,
     pub ctrl_tx: Mutex<Option<mpsc::UnboundedSender<ControlMessage>>>,
     pub file_tx: Mutex<Option<mpsc::UnboundedSender<PathBuf>>>,
@@ -98,6 +146,7 @@ impl SharedSessionState {
         Arc::new(Self {
             conn_state: Mutex::new(ConnectionState::Disconnected),
             stats: Mutex::new(TelemetryStats::default()),
+            input_tracker: Mutex::new(ResponseTracker::default()),
             latest_frame: Mutex::new(None),
             ctrl_tx: Mutex::new(None),
             file_tx: Mutex::new(None),
@@ -127,7 +176,21 @@ impl SharedSessionState {
 
     pub fn send_input(&self, ev: InputEvent) {
         if let Some(ref tx) = *self.ctrl_tx.lock() {
-            let _ = tx.send(ControlMessage::Input(ev));
+            let sent_at = Instant::now();
+            if tx.send(ControlMessage::Input(ev)).is_ok() {
+                if let Some(marker) = self.input_tracker.lock().begin(ev, sent_at) {
+                    let _ = tx.send(ControlMessage::Ping { client_ts_us: marker });
+                }
+            }
+        }
+    }
+
+    pub fn presented(&self, decoded_at: Instant, host_us: u64) {
+        let sample = self.input_tracker.lock().presented(host_us, Instant::now());
+        let mut stats = self.stats.lock();
+        stats.presented(decoded_at);
+        if sample.is_some() {
+            stats.input_response = sample;
         }
     }
 
@@ -163,6 +226,7 @@ pub struct ConnectParams {
     pub peer_id: u64,
     pub password: String,
     pub preferred_config: StreamConfig,
+    pub adaptive_fps: bool,
 }
 
 /// Start an asynchronous connection session on a background Tokio thread.
@@ -213,6 +277,7 @@ async fn run_session(
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<()> {
+    let connecting_since = Instant::now();
     let client_conn = connect_client(params.target).await?;
     let conn = client_conn.connection.clone();
     let transport = client_conn.transport_mode;
@@ -244,10 +309,12 @@ async fn run_session(
     };
 
     if !auth_resp.ok {
-        anyhow::bail!(
-            "{}",
-            auth_resp.reason.unwrap_or_else(|| "身份认证失败".into())
-        );
+        let reason = auth_resp.reason.as_deref().unwrap_or("身份认证失败");
+        // Older hosts report this state only as a raw ScreenCaptureKit diagnostic.
+        if reason.contains("ScreenCaptureKit failed (preflight=1 wait=0 displays=0 err=none)") {
+            anyhow::bail!("Mac 暂无可采集的屏幕，请确认屏幕已唤醒且 Mac 已解锁后重试");
+        }
+        anyhow::bail!("{reason}");
     }
 
     info!(
@@ -260,11 +327,34 @@ async fn run_session(
         "Connected to PrismDesk host"
     );
 
+    let refresh_supported = prism_net::supports_adaptive_refresh(&conn);
+    if refresh_supported {
+        write_control(
+            &mut ctrl_send,
+            &ControlMessage::SetStreamPolicy {
+                config: params.preferred_config,
+                adaptive: params.adaptive_fps,
+            },
+        )
+        .await?;
+    }
     *shared.latest_frame.lock() = None;
+    *shared.input_tracker.lock() = ResponseTracker::default();
     *shared.stats.lock() = TelemetryStats {
+        connecting_since: Some(connecting_since),
         transport: Some(transport),
+        refresh_supported,
+        max_fps: params.preferred_config.target_fps,
+        limit_fps: params.preferred_config.target_fps,
+        rate_since: Some(Instant::now()),
         ..TelemetryStats::default()
     };
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    *shared.ctrl_tx.lock() = Some(ctrl_tx.clone());
+    let initial_codec = auth_resp.active_codec;
+    let initial_width = auth_resp.screen_width;
+    let initial_height = auth_resp.screen_height;
 
     *shared.conn_state.lock() = ConnectionState::Connected {
         host_name: auth_resp.host_name,
@@ -274,19 +364,31 @@ async fn run_session(
         active_codec: auth_resp.active_codec,
         available_codecs: auth_resp.available_codecs,
         monitors: auth_resp.monitors,
+        display: if prism_net::supports_display_modes(&conn) {
+            DisplayControl::Loading
+        } else {
+            DisplayControl::Legacy
+        },
         audio_available: auth_resp.audio_available,
     };
     wake_ui();
 
     // Control outbound channel
-    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
-    *shared.ctrl_tx.lock() = Some(ctrl_tx.clone());
-
     let ctrl_send_task = tokio::spawn(async move {
-        while let Some(msg) = ctrl_rx.recv().await {
-            if write_control(&mut ctrl_send, &msg).await.is_err() {
-                break;
+        // recv_many returns as soon as one message is ready. Collapse only
+        // already queued hover positions, preserving drag samples and clicks.
+        let mut batch = Vec::with_capacity(64);
+        let mut held = 0u8;
+        while ctrl_rx.recv_many(&mut batch, 64).await != 0 {
+            for (index, msg) in batch.iter().enumerate() {
+                if skip_hover(msg, batch.get(index + 1), &mut held) {
+                    continue;
+                }
+                if write_control(&mut ctrl_send, msg).await.is_err() {
+                    return;
+                }
             }
+            batch.clear();
         }
     });
 
@@ -403,9 +505,9 @@ async fn run_session(
     });
 
     // Decode on a dedicated thread and publish the newest completed frame.
-    // Bounded async mpsc queue (capacity = 2) applies backpressure to the QUIC video stream
-    // without ever blocking a Tokio worker thread needed by control/input/ping tasks.
-    let (enc_tx, mut enc_rx) = mpsc::channel::<EncodedFrame>(2);
+    // Keep just one waiting compressed frame. Never drop a reference frame,
+    // and never block a Tokio worker needed by control and input.
+    let (enc_tx, mut enc_rx) = mpsc::channel::<EncodedFrame>(1);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shared_dec = shared.clone();
     let wake_dec = wake_ui.clone();
@@ -416,9 +518,8 @@ async fn run_session(
         let first_input_at = Arc::new(OnceLock::<Instant>::new());
         let first_input_for_callback = first_input_at.clone();
         let first_frame = OnceLock::new();
-        let fps_window = Mutex::new((Instant::now(), 0u32));
 
-        let on_frame: crate::decoder::FrameCallback = Arc::new(move |frame| {
+        let on_frame: crate::decoder::FrameCallback = Arc::new(move |frame, host_us| {
             if !decoder_alive.load(Ordering::Relaxed) {
                 return;
             }
@@ -433,15 +534,20 @@ async fn run_session(
                 DecodedFrame::Bgra8 { width, height, .. } => {
                     (*width, *height, "BGRA8 原生", "sRGB Full (0–255)")
                 }
+                #[cfg(target_os = "macos")]
+                DecodedFrame::MetalSurface(pb) => {
+                    (pb.width, pb.height, "BGRA8 零拷贝 (IOSurface)", "sRGB Full (0–255)")
+                }
             };
             {
                 let mut st = sh_cb.stats.lock();
+                st.decoded += 1;
                 st.frame_width = fw;
                 st.frame_height = fh;
                 st.pixel_format = pix_fmt;
                 st.color_range = col_range;
             }
-            publish_ready_frame(&sh_cb.latest_frame, ReadyFrame { frame, decoded_at });
+            publish_ready_frame(&sh_cb.latest_frame, ReadyFrame { frame, decoded_at, host_us });
 
             first_frame.get_or_init(|| {
                 if let Some(started_at) = first_input_for_callback.get() {
@@ -450,19 +556,11 @@ async fn run_session(
                     info!(first_decode_ms = ms, "Decoded the first video frame");
                 }
             });
-            {
-                let mut window = fps_window.lock();
-                window.1 += 1;
-                let elapsed = window.0.elapsed();
-                if elapsed >= Duration::from_secs(1) {
-                    sh_cb.stats.lock().decode_fps = window.1 as f32 / elapsed.as_secs_f32();
-                    *window = (decoded_at, 0);
-                }
-            }
             wk_cb();
         });
 
         let mut decoder = VideoDecoderEngine::new(on_frame);
+        decoder.prewarm(initial_codec, initial_width, initial_height);
         while let Some(encoded) = enc_rx.blocking_recv() {
             first_input_at.get_or_init(Instant::now);
             if let Err(e) = decoder.decode(&encoded) {
@@ -607,6 +705,22 @@ async fn run_session(
             }
             msg = read_control(&mut ctrl_recv) => {
                 match msg {
+                    Ok(ControlMessage::RefreshStatus { max_fps, limit_fps, limit_kbps, .. }) if refresh_supported => {
+                        let mut stats = shared.stats.lock();
+                        stats.max_fps = max_fps;
+                        stats.limit_fps = limit_fps;
+                        stats.limit_kbps = limit_kbps;
+                        drop(stats);
+                        wake_ui();
+                    }
+                    Ok(ControlMessage::Pong { client_ts_us, host_ts_us })
+                        if client_ts_us & INPUT_PROBE != 0 => {
+                        let sample = shared.input_tracker.lock().ack(client_ts_us, host_ts_us, Instant::now());
+                        if sample.is_some() {
+                            shared.stats.lock().input_response = sample;
+                            wake_ui();
+                        }
+                    }
                     Ok(ControlMessage::Pong { client_ts_us, .. }) => {
                         let rtt_us = now_us().saturating_sub(client_ts_us);
                         shared.stats.lock().rtt_ms = rtt_us as f32 / 1000.0;
@@ -621,8 +735,35 @@ async fn run_session(
                         st.transport = Some(transport);
                         wake_ui();
                     }
+                    Ok(ControlMessage::DisplayModes(options)) => {
+                        if let ConnectionState::Connected { display, .. } = &mut *shared.conn_state.lock() {
+                            *display = DisplayControl::Ready(Arc::new(options));
+                        }
+                        wake_ui();
+                    }
+                    Ok(ControlMessage::DisplayModeResult { monitor_index, result }) => {
+                        match result {
+                            Ok(mode) => {
+                                if let ConnectionState::Connected {
+                                    display: DisplayControl::Ready(options), ..
+                                } = &mut *shared.conn_state.lock()
+                                {
+                                    if options.monitor_index == monitor_index {
+                                        Arc::make_mut(options).current = Some(mode);
+                                    }
+                                }
+                                shared.set_toast(format!(
+                                    "主机显示模式为 {}×{} · {} Hz",
+                                    mode.width, mode.height, mode.refresh_hz
+                                ));
+                            }
+                            Err(message) => shared.set_toast(message),
+                        }
+                        wake_ui();
+                    }
                     Ok(ControlMessage::ScreenChanged { width, height, active_codec, .. }) => {
-                        *shared.latest_frame.lock() = None;
+                        // Video and control are independent streams. The only new
+                        // keyframe on an idle desktop may already be ready to render.
                         let mut cs = shared.conn_state.lock();
                         if let ConnectionState::Connected {
                             ref mut screen_width,
@@ -818,6 +959,43 @@ fn save_downloaded_file(file_name: &str, data: &[u8]) -> Result<PathBuf> {
     Ok(dst)
 }
 
+fn skip_hover(msg: &ControlMessage, next: Option<&ControlMessage>, held: &mut u8) -> bool {
+    match msg {
+        ControlMessage::Input(InputEvent::MouseButton { button, pressed }) => {
+            let mask = 1 << *button as u8;
+            if *pressed {
+                *held |= mask;
+            } else {
+                *held &= !mask;
+            }
+        }
+        ControlMessage::Input(InputEvent::ReleaseAll) => *held = 0,
+        ControlMessage::Input(InputEvent::MouseMoveAbs { .. }) if *held == 0 => {
+            return matches!(
+                next,
+                Some(ControlMessage::Input(InputEvent::MouseMoveAbs { .. }))
+            );
+        }
+        _ => {}
+    }
+    false
+}
+
+#[test]
+fn fps_counts_only_new_video_and_expires_during_idle() {
+    let start = Instant::now();
+    let mut stats = TelemetryStats::default();
+    assert!(!stats.sample_rates(start));
+    stats.decoded = 90;
+    for _ in 0..60 {
+        stats.presented(start);
+    }
+    assert!(stats.sample_rates(start + Duration::from_secs(1)));
+    assert_eq!((stats.decode_fps, stats.present_fps), (90.0, 60.0));
+    assert!(stats.sample_rates(start + Duration::from_secs(2)));
+    assert_eq!((stats.decode_fps, stats.present_fps), (0.0, 0.0));
+}
+
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -842,6 +1020,47 @@ fn fnv1a_bytes(data: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use prism_proto::{ColorSpace, VideoCodec};
+
+    #[test]
+    fn sampled_input_precedes_marker_and_waits_for_a_new_submission() {
+        let shared = SharedSessionState::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *shared.ctrl_tx.lock() = Some(tx);
+        let wheel = InputEvent::MouseWheel { dx: 0., dy: 2. };
+        shared.send_input(wheel);
+        assert!(matches!(rx.try_recv(), Ok(ControlMessage::Input(ev)) if ev == wheel));
+        let ControlMessage::Ping { client_ts_us } = rx.try_recv().unwrap() else {
+            panic!("missing timing marker");
+        };
+        assert_ne!(client_ts_us & INPUT_PROBE, 0);
+        shared.stats.lock().connecting_since = Some(Instant::now());
+        shared.input_tracker.lock().ack(client_ts_us, 90, Instant::now());
+        shared.presented(Instant::now(), 80);
+        assert!(shared.stats.lock().input_response.is_none());
+        let first = shared.stats.lock().first_present_ms.unwrap();
+        shared.presented(Instant::now(), 100);
+        let stats = shared.stats.lock();
+        assert_eq!(stats.input_response.unwrap().count, 1);
+        assert_eq!(stats.first_present_ms, Some(first));
+        assert_eq!(stats.rtt_ms, 0.);
+    }
+
+    #[test]
+    fn queued_hover_moves_coalesce_without_crossing_clicks_or_dragging() {
+        let position = ControlMessage::Input(InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 });
+        let button = |pressed| ControlMessage::Input(InputEvent::MouseButton {
+            button: prism_proto::MouseButton::Left,
+            pressed,
+        });
+        let mut held = 0;
+        assert!(skip_hover(&position, Some(&position), &mut held));
+        assert!(!skip_hover(&position, Some(&button(true)), &mut held));
+        assert!(!skip_hover(&button(true), Some(&position), &mut held));
+        assert!(!skip_hover(&position, Some(&position), &mut held));
+        assert!(!skip_hover(&button(false), Some(&position), &mut held));
+        assert!(skip_hover(&position, Some(&position), &mut held));
+        assert!(!skip_hover(&position, None, &mut held));
+    }
 
     fn dummy_frame(seq: u32, width: u32, height: u32) -> EncodedFrame {
         EncodedFrame {
@@ -977,6 +1196,7 @@ mod tests {
             active_codec: VideoCodec::HevcHardware,
             available_codecs: vec![VideoCodec::HevcHardware],
             monitors: vec![],
+            display: DisplayControl::Legacy,
             audio_available: false,
         };
 
@@ -992,6 +1212,7 @@ mod tests {
             active_codec: VideoCodec::HevcHardware,
             available_codecs: vec![VideoCodec::HevcHardware],
             monitors: vec![],
+            display: DisplayControl::Legacy,
             audio_available: false,
         };
 
@@ -1069,6 +1290,7 @@ mod tests {
                     dirty_rects: Some(vec![r1]),
                 },
                 decoded_at: Instant::now(),
+                host_us: 0,
             },
         );
         // Frame 2 delta arrives before renderer consumes Frame 1 -> dirty rects must accumulate!
@@ -1082,6 +1304,7 @@ mod tests {
                     dirty_rects: Some(vec![r2]),
                 },
                 decoded_at: Instant::now(),
+                host_us: 0,
             },
         );
         if let Some(ReadyFrame {
@@ -1108,6 +1331,7 @@ mod tests {
                     dirty_rects: Some(vec![r1]),
                 },
                 decoded_at: Instant::now(),
+                host_us: 0,
             },
         );
         if let Some(ReadyFrame {

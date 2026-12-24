@@ -42,6 +42,54 @@ pub struct MonitorInfo {
     pub is_primary: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayModes {
+    pub monitor_index: u32,
+    pub current: Option<DisplayMode>,
+    /// One tested refresh rate per resolution. Empty for read-only displays.
+    pub supported: Vec<DisplayMode>,
+}
+
+impl DisplayModes {
+    /// Keep the aspect ratio close to the best available fit. Within five
+    /// percentage points of coverage, prefer the closest source pixel count.
+    pub fn best_fit(&self, width: u32, height: u32) -> Option<DisplayMode> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let target_ratio = f64::from(width) / f64::from(height);
+        let target_area = f64::from(width) * f64::from(height);
+        let coverage = |mode: &DisplayMode| {
+            let ratio = f64::from(mode.width) / f64::from(mode.height);
+            ratio.min(target_ratio) / ratio.max(target_ratio)
+        };
+        let detail = |mode: &DisplayMode| {
+            let area = f64::from(mode.width) * f64::from(mode.height);
+            area.min(target_area) / area.max(target_area)
+        };
+        let candidates = self
+            .supported
+            .iter()
+            .filter(|mode| mode.width >= width.min(1280) && mode.height >= height.min(720));
+        let best_coverage = candidates.clone().map(coverage).max_by(f64::total_cmp)?;
+        candidates
+            .filter(|mode| coverage(mode) >= best_coverage - 0.05)
+            .max_by(|a, b| {
+                detail(a)
+                    .total_cmp(&detail(b))
+                    .then_with(|| coverage(a).total_cmp(&coverage(b)))
+            })
+            .copied()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthResponse {
     pub ok: bool,
@@ -179,6 +227,24 @@ pub enum ControlMessage {
     DownloadFile {
         path: String,
     },
+    // Keep the v1 bincode discriminants stable. Only v2 peers receive these.
+    DisplayModes(DisplayModes),
+    DisplayModeResult {
+        monitor_index: u32,
+        result: Result<DisplayMode, String>,
+    },
+    /// v3 only. The numeric target is a ceiling, never a display-mode request.
+    SetStreamPolicy {
+        config: StreamConfig,
+        adaptive: bool,
+    },
+    /// Active network limits. Actual output may fall to zero on an idle desktop.
+    RefreshStatus {
+        adaptive: bool,
+        max_fps: u16,
+        limit_fps: u16,
+        limit_kbps: u32,
+    },
 }
 
 /// A single file or directory entry returned by `ControlMessage::DirListing`.
@@ -198,4 +264,47 @@ pub fn encode_control_frame(msg: &ControlMessage) -> anyhow::Result<Vec<u8>> {
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&body);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retina_fit_uses_offered_modes_and_preserves_refresh() {
+        let desktop = DisplayMode {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 220,
+        };
+        let wide = DisplayMode {
+            width: 1920,
+            height: 1200,
+            refresh_hz: 220,
+        };
+        let mut modes = DisplayModes {
+            monitor_index: 0,
+            current: Some(desktop),
+            supported: vec![
+                desktop,
+                wide,
+                DisplayMode {
+                    width: 1600,
+                    height: 1024,
+                    refresh_hz: 220,
+                },
+                DisplayMode {
+                    width: 1280,
+                    height: 800,
+                    refresh_hz: 60,
+                },
+            ],
+        };
+        assert_eq!(modes.best_fit(3420, 2224), Some(wide));
+        assert_eq!(modes.best_fit(2560, 1664), Some(wide));
+        assert_eq!(modes.best_fit(2560, 1440), Some(desktop));
+        assert_eq!(modes.best_fit(0, 0), None);
+        modes.supported.clear();
+        assert_eq!(modes.best_fit(3420, 2224), None);
+    }
 }

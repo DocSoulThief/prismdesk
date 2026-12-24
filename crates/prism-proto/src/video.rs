@@ -27,9 +27,9 @@ impl VideoCodec {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Hevc444 => "HEVC 4:4:4 (原画硬编)",
-            Self::HevcHardware => "HEVC 极速硬解 (Mac 免FFmpeg)",
-            Self::H264_444 => "H.264 4:4:4 (兼容原画)",
+            Self::Hevc444 => "HEVC 4:4:4",
+            Self::HevcHardware => "HEVC 4:2:0（硬件优先）",
+            Self::H264_444 => "H.264 4:4:4",
             Self::LosslessRgbTile => "Lossless RGB (100%无损)",
         }
     }

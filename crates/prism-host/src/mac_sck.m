@@ -62,8 +62,7 @@ static void prism_audio_ring_clear(void) {
     dispatch_queue_t _videoQueue;
     dispatch_queue_t _audioQueue;
     pthread_mutex_t _lock;
-    uint8_t* _buf;
-    size_t _bufCap;
+    CVPixelBufferRef _latest;
     uint32_t _width;
     uint32_t _height;
     uint64_t _seq;
@@ -79,8 +78,7 @@ static void prism_audio_ring_clear(void) {
     self = [super init];
     if (self) {
         pthread_mutex_init(&_lock, NULL);
-        _buf = NULL;
-        _bufCap = 0;
+        _latest = NULL;
         _width = 0;
         _height = 0;
         _seq = 0;
@@ -95,11 +93,7 @@ static void prism_audio_ring_clear(void) {
 
 - (void)dealloc {
     pthread_mutex_lock(&_lock);
-    if (_buf) {
-        free(_buf);
-        _buf = NULL;
-    }
-    _bufCap = 0;
+    if (_latest) CVPixelBufferRelease(_latest);
     pthread_mutex_unlock(&_lock);
     pthread_mutex_destroy(&_lock);
 }
@@ -207,43 +201,25 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (!CMSampleBufferIsValid(sampleBuffer)) {
         return;
     }
-    CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!pb) {
-        return;
+    CFArrayRef info = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (info && CFArrayGetCount(info) > 0) {
+        NSDictionary* frame = (__bridge NSDictionary*)CFArrayGetValueAtIndex(info, 0);
+        NSNumber* status = frame[SCStreamFrameInfoStatus];
+        if (status && status.integerValue == SCFrameStatusIdle) return;
     }
-    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-        return;
-    }
-    size_t w = CVPixelBufferGetWidth(pb);
-    size_t h = CVPixelBufferGetHeight(pb);
-    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-    const uint8_t* src = (const uint8_t*)CVPixelBufferGetBaseAddress(pb);
-    if (src && w > 0 && h > 0) {
-        size_t rowBytes = w * 4;
-        size_t total = rowBytes * h;
-        pthread_mutex_lock(&_lock);
-        if (total > _bufCap) {
-            uint8_t* next = (uint8_t*)realloc(_buf, total);
-            if (next) {
-                _buf = next;
-                _bufCap = total;
-            }
-        }
-        if (_buf && _bufCap >= total) {
-            if (bpr == rowBytes) {
-                memcpy(_buf, src, total);
-            } else {
-                for (size_t y = 0; y < h; y++) {
-                    memcpy(_buf + y * rowBytes, src + y * bpr, rowBytes);
-                }
-            }
-            _width = (uint32_t)w;
-            _height = (uint32_t)h;
-            _seq += 1;
-        }
-        pthread_mutex_unlock(&_lock);
-    }
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) return;
+
+    // Retain only the newest surface. Copy it once, when the encoder is ready.
+    CVPixelBufferRetain(pb);
+    pthread_mutex_lock(&_lock);
+    CVPixelBufferRef older = _latest;
+    _latest = pb;
+    _width = (uint32_t)CVPixelBufferGetWidth(pb);
+    _height = (uint32_t)CVPixelBufferGetHeight(pb);
+    _seq += 1;
+    pthread_mutex_unlock(&_lock);
+    if (older) CVPixelBufferRelease(older);
 }
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
@@ -255,6 +231,29 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 
 @end
+
+// Use the same CoreGraphics ordering as enumerate_monitors(). ScreenCaptureKit
+// may return displays in a different order, particularly after a hot-plug.
+static CGDirectDisplayID prism_display_id(uint32_t index) {
+    CGDirectDisplayID ids[8];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(8, ids, &count) != kCGErrorSuccess || index >= count) {
+        return kCGNullDirectDisplay;
+    }
+    return ids[index];
+}
+
+bool prism_display_bounds(uint32_t index, double* bounds) {
+    CGDirectDisplayID display = prism_display_id(index);
+    if (display == kCGNullDirectDisplay) return false;
+    CGRect rect = CGDisplayBounds(display);
+    if (CGRectIsEmpty(rect)) return false;
+    bounds[0] = rect.origin.x;
+    bounds[1] = rect.origin.y;
+    bounds[2] = rect.size.width;
+    bounds[3] = rect.size.height;
+    return true;
+}
 
 void* prism_sck_start(
     uint32_t monitor_index,
@@ -292,6 +291,12 @@ void* prism_sck_start(
 
             dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC));
             long waitRes = dispatch_semaphore_wait(sem, timeout);
+            if (waitRes == 0 && preflight && !contentErr && foundContent && foundContent.displays.count == 0) {
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap, "Mac 暂无可采集的屏幕，请确认屏幕已唤醒且 Mac 已解锁后重试");
+                }
+                return NULL;
+            }
             if (waitRes != 0 || contentErr != nil || !foundContent || foundContent.displays.count == 0) {
                 if (err_buf && err_cap > 0) {
                     snprintf(err_buf, err_cap, "preflight=%d wait=%ld displays=%lu err=%s",
@@ -303,11 +308,24 @@ void* prism_sck_start(
                 return NULL;
             }
 
-            NSUInteger idx = (monitor_index < foundContent.displays.count) ? monitor_index : 0;
-            SCDisplay* display = foundContent.displays[idx];
-            // Capture at crisp Retina HiDPI (2x logical, smoothly capped at 2560px wide for 60fps HEVC)
-            double rawW = (double)display.width * 2.0;
-            double rawH = (double)display.height * 2.0;
+            CGDirectDisplayID target = prism_display_id(monitor_index);
+            SCDisplay* display = nil;
+            for (SCDisplay* candidate in foundContent.displays) {
+                if (candidate.displayID == target) {
+                    display = candidate;
+                    break;
+                }
+            }
+            if (!display) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "Display %u unavailable", monitor_index);
+                return NULL;
+            }
+            // Native pixel dimensions also work for scaled Retina and 1x external screens.
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(target);
+            double rawW = mode ? CGDisplayModeGetPixelWidth(mode) : display.width;
+            double rawH = mode ? CGDisplayModeGetPixelHeight(mode) : display.height;
+            if (mode) CGDisplayModeRelease(mode);
+            if (rawW < 2 || rawH < 2) return NULL;
             if (rawW > 2560.0) {
                 double scale = 2560.0 / rawW;
                 rawW = 2560.0;
@@ -315,8 +333,6 @@ void* prism_sck_start(
             }
             uint32_t capW = (uint32_t)rawW;
             uint32_t capH = (uint32_t)rawH;
-            if (capW < 640) capW = 640;
-            if (capH < 480) capH = 480;
             capW = capW & ~1u;
             capH = capH & ~1u;
 
@@ -325,7 +341,8 @@ void* prism_sck_start(
             cfg.width = capW;
             cfg.height = capH;
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.minimumFrameInterval = CMTimeMake(1, 60);
+            // The Rust scheduler limits consumption to the session's current cap.
+            cfg.minimumFrameInterval = CMTimeMake(1, 144);
             // Hide host cursor from video so Windows client renders 0ms native local hardware cursor!
             cfg.showsCursor = NO;
             cfg.queueDepth = 3;
@@ -420,7 +437,7 @@ int prism_sck_poll(
         pthread_mutex_unlock(&session->_lock);
         return -2;
     }
-    if (session->_seq == *last_seq || !session->_buf || session->_width == 0 || session->_height == 0) {
+    if (session->_seq == *last_seq || !session->_latest || session->_width == 0 || session->_height == 0) {
         pthread_mutex_unlock(&session->_lock);
         return 0;
     }
@@ -431,10 +448,30 @@ int prism_sck_poll(
         pthread_mutex_unlock(&session->_lock);
         return -1;
     }
-    memcpy(dst, session->_buf, needed);
+    CVPixelBufferRef pb = session->_latest;
+    session->_latest = NULL;
     *last_seq = session->_seq;
     pthread_mutex_unlock(&session->_lock);
-    return 1;
+
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        CVPixelBufferRelease(pb);
+        return 0;
+    }
+    const uint8_t* src = (const uint8_t*)CVPixelBufferGetBaseAddress(pb);
+    size_t stride = CVPixelBufferGetBytesPerRow(pb);
+    size_t rowBytes = CVPixelBufferGetWidth(pb) * 4;
+    size_t height = CVPixelBufferGetHeight(pb);
+    bool valid = src && stride >= rowBytes && rowBytes * height == needed;
+    if (valid && stride == rowBytes) {
+        memcpy(dst, src, needed);
+    } else if (valid) {
+        for (size_t y = 0; y < height; y++) {
+            memcpy(dst + y * rowBytes, src + y * stride, rowBytes);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(pb);
+    return valid ? 1 : 0;
 }
 
 void prism_sck_stop(void* handle) {

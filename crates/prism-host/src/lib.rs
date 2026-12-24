@@ -3,6 +3,7 @@ mod capture;
 mod display;
 mod encoder;
 mod input;
+mod refresh;
 
 use anyhow::Result;
 use capture::ScreenCapturer;
@@ -296,7 +297,7 @@ async fn handle_client_session(
     let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
 
     // 1. Authenticate client
-    let auth_req = match read_control(&mut ctrl_recv).await? {
+    let mut auth_req = match read_control(&mut ctrl_recv).await? {
         ControlMessage::AuthRequest(req) => req,
         other => anyhow::bail!("expected AuthRequest, got {other:?}"),
     };
@@ -328,33 +329,34 @@ async fn handle_client_session(
         anyhow::bail!("client authentication failed");
     }
 
-    // 2. Initialize GPU Zero-Copy ddagrab -> NVENC first (100% VRAM, 0 CPU copy, 0ms local cursor),
-    //    automatically falling back to DXGI/GDI + VideoEncoderEngine when needed.
-    let mon_dims = monitors
-        .get(initial_monitor as usize)
-        .map(|m| (m.width, m.height))
-        .unwrap_or((1920, 1080));
-
-    let mut dda_zero_copy = if !test_pattern
-        && auth_req.preferred_config.codec == prism_proto::VideoCodec::HevcHardware
+    auth_req.preferred_config = caps.resolve(auth_req.preferred_config);
+    let initial_cfg = auth_req.preferred_config;
+    // A motionless Windows desktop can leave ddagrab waiting for its next
+    // update. Give it a head start, then overlap native initialization with
+    // the rest of the GPU probe. Commit to one encoder before sending video.
+    let mut gpu_start = None;
+    let mut dda_zero_copy = None;
+    if cfg!(windows) && !test_pattern
+        && initial_cfg.codec == prism_proto::VideoCodec::HevcHardware
+        && caps.hevc_backend.as_deref() == Some("hevc_nvenc")
     {
-        match ZeroCopyDdaEncoder::try_spawn(
-            &caps,
-            initial_monitor,
-            mon_dims.0,
-            mon_dims.1,
-            auth_req.preferred_config,
-            false,
-        ) {
-            Ok(enc) => Some(enc),
-            Err(e) => {
-                warn!(error = %e, "Zero-copy ddagrab unavailable, falling back to DXGI/GDI capture pipeline");
-                None
-            }
+        let (width, height) = monitors.get(initial_monitor as usize)
+            .map(|m| (m.width, m.height))
+            .unwrap_or((1920, 1080));
+        let probe_caps = caps.clone();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(ZeroCopyDdaEncoder::try_spawn(
+                &probe_caps, initial_monitor, width, height, initial_cfg, false,
+            ));
+        });
+        match tokio::time::timeout(Duration::from_millis(240), &mut rx).await {
+            Ok(Ok(Ok(encoder))) => dda_zero_copy = Some(encoder),
+            Ok(Ok(Err(e))) => warn!(error = %e, "Starting native capture"),
+            Ok(Err(_)) => warn!("GPU startup task ended before initialization"),
+            Err(_) => gpu_start = Some(rx),
         }
-    } else {
-        None
-    };
+    }
 
     let (init_w, init_h, active_codec, color_space, mut fallback_pipeline) =
         if let Some(ref dda) = dda_zero_copy {
@@ -428,7 +430,7 @@ async fn handle_client_session(
         codec = ?active_codec,
         monitors = monitors.len(),
         %transport,
-        "Client authenticated; starting 4:4:4 + studio audio stream"
+        "Client authenticated; starting desktop stream"
     );
 
     write_control(
@@ -462,9 +464,8 @@ async fn handle_client_session(
     let running = Arc::new(AtomicBool::new(true));
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let low_bw_audio = Arc::new(AtomicBool::new(false));
-    let pending_config: Arc<Mutex<Option<StreamConfig>>> = Arc::new(Mutex::new(None));
-    let user_target_config: Arc<Mutex<StreamConfig>> =
-        Arc::new(Mutex::new(auth_req.preferred_config));
+    let supports_refresh = prism_net::supports_adaptive_refresh(&conn);
+    let policy = Arc::new(Mutex::new(refresh::StreamPolicy::new(auth_req.preferred_config)));
     let pending_monitor: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
     let keyframe_requested = Arc::new(AtomicBool::new(false));
     let last_clipboard: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -580,13 +581,12 @@ async fn handle_client_session(
     // capture NEVER gets more than 1 frame ahead of Wi-Fi transmission (zero bufferbloat!).
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1);
     let cap_running = running.clone();
-    let cap_cfg = pending_config.clone();
+    let cap_policy = policy.clone();
     let cap_mon = pending_monitor.clone();
     let cap_kf = keyframe_requested.clone();
     let cap_ctrl_tx = ctrl_tx.clone();
     let cap_caps = caps.clone();
-    let initial_cfg = auth_req.preferred_config;
-    let initial_fps = initial_cfg.target_fps.max(15).min(240);
+    let initial_fps = initial_cfg.target_fps.clamp(15, 240);
 
     let capture_thread = std::thread::spawn(move || {
         // Keep the host display awake and wake it up while a remote client is connected
@@ -594,6 +594,11 @@ async fn handle_client_session(
         let mut cur_mon = initial_monitor;
         let mut cur_cfg = initial_cfg;
         let mut target_fps = initial_fps;
+        let mut previous_pixels = Vec::new();
+        let mut resend = false;
+        let mut last_motion_at = Instant::now();
+        let mut static_refined = false;
+        let mut next_capture = Instant::now();
         let mut last_dims = (init_w, init_h);
         let mut frame_buf: Vec<u8> = Vec::new();
         let mut stats_window = Instant::now();
@@ -625,10 +630,39 @@ async fn handle_client_session(
             fb.as_ref().map(|(c, _)| c.dimensions())
         };
 
+        let mut consecutive_encode_errors: u32 = 0;
+
         while cap_running.load(Ordering::Relaxed) {
+            // Expire stale FPS and bitrate values even if the desktop stops changing.
+            if stats_window.elapsed() >= Duration::from_secs(1) {
+                let secs = stats_window.elapsed().as_secs_f32().max(0.001);
+                let fps = frames_in_window as f32 / secs;
+                let bitrate_kbps = ((bytes_in_window as f64 * 8.0) / 1000.0 / secs as f64) as u32;
+                let sample_count = u64::from(timed_frames_in_window);
+                let avg_cap = total_cap_us.checked_div(sample_count).unwrap_or(0) as u32;
+                let avg_enc = total_enc_us.checked_div(sample_count).unwrap_or(0) as u32;
+                let _ = cap_ctrl_tx.send(ControlMessage::HostStats {
+                    capture_us: avg_cap,
+                    encode_us: avg_enc,
+                    bitrate_kbps,
+                    fps,
+                    transport,
+                });
+                stats_window = Instant::now();
+                frames_in_window = 0;
+                bytes_in_window = 0;
+                timed_frames_in_window = 0;
+                total_cap_us = 0;
+                total_enc_us = 0;
+            }
+
             // Handle monitor switch
-            if let Some(new_mon) = cap_mon.lock().take() {
+            let next_monitor = cap_mon.lock().take();
+            if let Some(new_mon) = next_monitor {
+                gpu_start = None;
                 cur_mon = new_mon;
+                previous_pixels.clear();
+                resend = false;
                 dda_zero_copy = None;
                 fallback_pipeline = None;
                 let mons = enumerate_monitors();
@@ -648,22 +682,31 @@ async fn handle_client_session(
                 } else {
                     last_dims = (w, h);
                 }
-                let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
-                    width: last_dims.0,
-                    height: last_dims.1,
-                    active_codec: cur_cfg.codec,
-                    color_space: prism_proto::ColorSpace::Yuv444FullBt709,
-                });
+                if let Some(message) = screen_changed(last_dims, &fallback_pipeline, &dda_zero_copy)
+                {
+                    let _ = cap_ctrl_tx.send(message);
+                }
                 info!(monitor = cur_mon, w = last_dims.0, h = last_dims.1, "Switched active capture monitor");
             }
 
             // Handle stream config change (codec / bitrate / FPS)
-            if let Some(new_cfg) = cap_cfg.lock().take() {
-                cur_cfg = new_cfg;
-                target_fps = cur_cfg.target_fps.max(15).min(240);
-                if !test_pattern && cur_cfg.codec == prism_proto::VideoCodec::HevcHardware {
+            let (next_config, adaptive) = {
+                let policy = cap_policy.lock();
+                (policy.effective(), policy.adaptive())
+            };
+            if next_config != cur_cfg {
+                gpu_start = None;
+                cur_cfg = next_config;
+                target_fps = cur_cfg.target_fps;
+                next_capture = Instant::now();
+                resend = true;
+                // A newly configured encoder starts with an independent frame.
+                // Avoid tearing it down again to satisfy the same ABR change.
+                cap_kf.store(false, Ordering::Release);
+                if cfg!(windows) && !test_pattern && cur_cfg.codec == prism_proto::VideoCodec::HevcHardware {
                     drop(dda_zero_copy.take());
                     fallback_pipeline = None;
+                    previous_pixels.clear();
                     dda_zero_copy = ZeroCopyDdaEncoder::try_spawn(
                         &cap_caps,
                         cur_mon,
@@ -680,24 +723,35 @@ async fn handle_client_session(
                     if let Some((ref cap, ref mut enc)) = fallback_pipeline {
                         let (w, h) = cap.dimensions();
                         if let Err(e) = enc.reconfigure(cur_cfg, w, h) {
-                            error!(error = %e, "Failed to reconfigure encoder");
+                            warn!(error = %e, "Rebuilding capture pipeline after encoder change failed");
+                            fallback_pipeline = None;
+                            previous_pixels.clear();
                         }
                     } else {
-                        let _ = ensure_fallback(&mut fallback_pipeline, cur_mon, cur_cfg);
+                        if let Some(dims) =
+                            ensure_fallback(&mut fallback_pipeline, cur_mon, cur_cfg)
+                        {
+                            last_dims = dims;
+                        }
                     }
                 }
-                let _ = cap_ctrl_tx.send(ControlMessage::ScreenChanged {
-                    width: last_dims.0,
-                    height: last_dims.1,
-                    active_codec: cur_cfg.codec,
-                    color_space: if cur_cfg.codec == prism_proto::VideoCodec::LosslessRgbTile {
-                        prism_proto::ColorSpace::Bgra8
-                    } else {
-                        prism_proto::ColorSpace::Yuv444FullBt709
-                    },
-                });
+                if let Some(message) = screen_changed(last_dims, &fallback_pipeline, &dda_zero_copy)
+                {
+                    let _ = cap_ctrl_tx.send(message);
+                }
             }
 
+            if let Some(probe) = gpu_start.as_mut() {
+                match probe.try_recv() {
+                    Ok(Ok(encoder)) if (encoder.width, encoder.height) == last_dims => {
+                        dda_zero_copy = Some(encoder);
+                        gpu_start = None;
+                        fallback_pipeline = None;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                    _ => gpu_start = None,
+                }
+            }
             // === Fast Path: 100% GPU VRAM Zero-Copy ddagrab -> NVENC ===
             if let Some(ref mut dda) = dda_zero_copy {
                 if cap_kf.swap(false, Ordering::AcqRel) {
@@ -738,8 +792,11 @@ async fn handle_client_session(
                         continue;
                     }
                 }
-                let frame_interval = Duration::from_micros(1_000_000 / (target_fps as u64).max(1));
-                let loop_start = Instant::now();
+                let frame_interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
+                // Wait before sampling so a newly captured image never sits in a pacing queue.
+                if let Some(wait) = next_capture.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
 
                 if let Some((ref mut capturer, ref mut encoder)) = fallback_pipeline {
                     let cap_t0 = Instant::now();
@@ -747,14 +804,48 @@ async fn handle_client_session(
                     let (cap_w, cap_h, dirty_rects) =
                         match capturer.capture_into_with_dirty(timeout_ms, &mut frame_buf) {
                             Ok(Some(res)) => res,
-                            Ok(None) => continue,
+                            Ok(None) if (resend || cap_kf.load(Ordering::Acquire)) && !previous_pixels.is_empty() => {
+                                std::mem::swap(&mut frame_buf, &mut previous_pixels);
+                                (last_dims.0, last_dims.1, None)
+                            }
+                            Ok(None) => {
+                                // Hybrid Clarity Mode: when hardware HEVC (4:2:0) settles for >= 150ms,
+                                // emit one bit-exact Lossless RGB refinement frame for razor-sharp small text!
+                                if encoder.active_codec() == prism_proto::VideoCodec::HevcHardware
+                                    && !static_refined
+                                    && !previous_pixels.is_empty()
+                                    && last_dims.0 > 0
+                                    && last_dims.1 > 0
+                                    && last_motion_at.elapsed() >= Duration::from_millis(350)
+                                {
+                                    if let Ok(Some(ref_frame)) = encoder.encode_static_lossless_refinement(
+                                        &previous_pixels,
+                                        last_dims.0,
+                                        last_dims.1,
+                                    ) {
+                                        bytes_in_window += ref_frame.data.len();
+                                        frames_in_window += 1;
+                                        if frame_tx.blocking_send(ref_frame).is_err() {
+                                            return;
+                                        }
+                                        static_refined = true;
+                                    }
+                                }
+                                continue;
+                            }
                             Err(e) => {
                                 warn!(error = %e, "Screen capture error");
                                 std::thread::sleep(Duration::from_millis(50));
                                 continue;
                             }
                         };
-                    let cap_us = cap_t0.elapsed().as_micros() as u64;
+                    let ready = Instant::now();
+                    let cap_us = ready.duration_since(cap_t0).as_micros() as u64;
+                    next_capture = if ready.saturating_duration_since(next_capture) < frame_interval {
+                        next_capture + frame_interval
+                    } else {
+                        ready + frame_interval
+                    };
 
                     let dims_changed = (cap_w, cap_h) != last_dims;
                     if dims_changed {
@@ -768,6 +859,30 @@ async fn handle_client_session(
                     }
 
                     let force_kf = cap_kf.swap(false, Ordering::AcqRel) || dims_changed;
+                    // Compare complete raw frames, not a sparse hash that could miss a caret
+                    // or a one-pixel edit. Never discard an already encoded reference frame.
+                    if adaptive && !force_kf && !resend && frame_buf == previous_pixels {
+                        if encoder.active_codec() == prism_proto::VideoCodec::HevcHardware
+                            && !static_refined
+                            && last_dims.0 > 0
+                            && last_dims.1 > 0
+                            && last_motion_at.elapsed() >= Duration::from_millis(350)
+                        {
+                            if let Ok(Some(ref_frame)) = encoder.encode_static_lossless_refinement(
+                                &previous_pixels,
+                                last_dims.0,
+                                last_dims.1,
+                            ) {
+                                bytes_in_window += ref_frame.data.len();
+                                frames_in_window += 1;
+                                if frame_tx.blocking_send(ref_frame).is_err() {
+                                    return;
+                                }
+                                static_refined = true;
+                            }
+                        }
+                        continue;
+                    }
                     let enc_t0 = Instant::now();
                     match encoder.encode_bgra_with_dirty(
                         &frame_buf,
@@ -777,10 +892,26 @@ async fn handle_client_session(
                         force_kf,
                     ) {
                         Ok(encoded_list) => {
+                            consecutive_encode_errors = 0;
                             if !encoded_list.is_empty() {
+                                // GPU startup can finish during the first raw encode.
+                                // Prefer it until the first native packet is committed.
+                                if let Some(mut probe) = gpu_start.take() {
+                                    if let Ok(Ok(encoder)) = probe.try_recv() {
+                                        if (encoder.width, encoder.height) == last_dims {
+                                            dda_zero_copy = Some(encoder);
+                                            fallback_pipeline = None;
+                                            continue;
+                                        }
+                                    }
+                                }
                                 timed_frames_in_window += 1;
                                 total_cap_us += cap_us;
                                 total_enc_us += enc_t0.elapsed().as_micros() as u64;
+                                resend = false;
+                                last_motion_at = Instant::now();
+                                static_refined = false;
+                                std::mem::swap(&mut frame_buf, &mut previous_pixels);
                             }
                             for frame in encoded_list {
                                 frames_in_window += 1;
@@ -791,46 +922,43 @@ async fn handle_client_session(
                             }
                         }
                         Err(e) => {
-                            error!(error = %e, "Video encode failed");
+                            consecutive_encode_errors = consecutive_encode_errors.saturating_add(1);
+                            error!(
+                                error = %e,
+                                consecutive = consecutive_encode_errors,
+                                codec = ?cur_cfg.codec,
+                                "Video encode failed"
+                            );
+                            if consecutive_encode_errors == 3 {
+                                warn!("Rebuilding video encoder after 3 consecutive encode errors");
+                                let _ = encoder.reconfigure(cur_cfg, cap_w, cap_h);
+                                resend = true;
+                            } else if consecutive_encode_errors >= 5
+                                && cur_cfg.codec != prism_proto::VideoCodec::LosslessRgbTile
+                            {
+                                warn!(
+                                    from_codec = ?cur_cfg.codec,
+                                    "Video encoder exited repeatedly; automatically falling back to LosslessRgbTile so video recovers"
+                                );
+                                cur_cfg.codec = prism_proto::VideoCodec::LosslessRgbTile;
+                                let _ = encoder.reconfigure(cur_cfg, cap_w, cap_h);
+                                consecutive_encode_errors = 0;
+                                resend = true;
+                            }
                             std::thread::sleep(Duration::from_millis(50));
                         }
                     }
                 }
 
-                let elapsed = loop_start.elapsed();
-                if elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
-                }
             }
 
-            if stats_window.elapsed() >= Duration::from_secs(1) {
-                let secs = stats_window.elapsed().as_secs_f32().max(0.001);
-                let fps = frames_in_window as f32 / secs;
-                let bitrate_kbps = ((bytes_in_window as f64 * 8.0) / 1000.0 / secs as f64) as u32;
-                let sample_count = u64::from(timed_frames_in_window);
-                let avg_cap = total_cap_us.checked_div(sample_count).unwrap_or(0) as u32;
-                let avg_enc = total_enc_us.checked_div(sample_count).unwrap_or(0) as u32;
-                let _ = cap_ctrl_tx.send(ControlMessage::HostStats {
-                    capture_us: avg_cap,
-                    encode_us: avg_enc,
-                    bitrate_kbps,
-                    fps,
-                    transport,
-                });
-                stats_window = Instant::now();
-                frames_in_window = 0;
-                bytes_in_window = 0;
-                timed_frames_in_window = 0;
-                total_cap_us = 0;
-                total_enc_us = 0;
-            }
         }
     });
 
     // Single persistent strictly-ordered QUIC video stream + Smart WAN ABR & stale-video keyframe recovery
     let conn_video = conn.clone();
-    let abr_pending_cfg = pending_config.clone();
-    let abr_user_cfg = user_target_config.clone();
+    let stream_policy = policy.clone();
+    let stream_ctrl = ctrl_tx.clone();
     let abr_low_bw_audio = low_bw_audio.clone();
     let abr_kf = keyframe_requested.clone();
     let video_task = tokio::spawn(async move {
@@ -841,8 +969,8 @@ async fn handle_client_session(
                 return;
             }
         };
-        let initial_max = abr_user_cfg.lock().bitrate_kbps.max(3_000);
-        let mut abr = WanAbrController::new(initial_max);
+        let mut frames_sent = 0u32;
+        let mut last_frame = Instant::now();
         let mut backlog_events_in_window = 0u32;
         let mut bytes_sent_in_window = 0u64;
         let mut window_start = Instant::now();
@@ -869,6 +997,14 @@ async fn handle_client_session(
                 }
             }
 
+            if last_frame.elapsed() >= Duration::from_secs(1) {
+                window_start = Instant::now();
+                prev_stats = conn_video.stats();
+                frames_sent = 0;
+                bytes_sent_in_window = 0;
+                backlog_events_in_window = 0;
+            }
+            last_frame = Instant::now();
             let frame_bytes = frame.data.len() as u64;
             let send_t0 = Instant::now();
             match tokio::time::timeout(
@@ -878,6 +1014,7 @@ async fn handle_client_session(
             .await
             {
                 Ok(Ok(())) => {
+                    frames_sent += 1;
                     bytes_sent_in_window += frame_bytes;
                 }
                 Ok(Err(e)) => {
@@ -906,7 +1043,7 @@ async fn handle_client_session(
                 abr_low_bw_audio.store(false, Ordering::Relaxed);
             }
 
-            if send_ms > 35 {
+            if send_ms > 60 {
                 backlog_events_in_window += 1;
             }
 
@@ -923,15 +1060,14 @@ async fn handle_client_session(
                     .path
                     .lost_packets
                     .saturating_sub(prev_stats.path.lost_packets);
-                let loss_rate = if delta_sent > 0 {
+                // Require at least 30 packets in the 2s window so 1-2 stray Wi-Fi retries
+                // on a mostly idle desktop never masquerade as 5-10% WAN packet loss.
+                let loss_rate = if delta_sent >= 30 {
                     (delta_lost as f32) / (delta_sent as f32)
                 } else {
                     0.0
                 };
                 prev_stats = cur_stats;
-
-                let user_cfg = *abr_user_cfg.lock();
-                abr.set_max_bitrate(user_cfg.bitrate_kbps.max(3_000));
 
                 let sample = AbrSample {
                     rtt_ms,
@@ -939,24 +1075,23 @@ async fn handle_client_session(
                     goodput_kbps,
                     send_backlog_events: backlog_events_in_window,
                 };
-                if let Some((new_kbps, request_kf)) = abr.update(sample) {
-                    let mut adapted = user_cfg;
-                    adapted.bitrate_kbps = new_kbps;
-                    *abr_pending_cfg.lock() = Some(adapted);
-                    if request_kf {
-                        abr_kf.store(true, Ordering::Release);
+                let mut policy = stream_policy.lock();
+                if policy.observe(sample, frames_sent) {
+                    let effective = policy.effective();
+                    if supports_refresh {
+                        let _ = stream_ctrl.send(policy.status());
                     }
                     info!(
                         rtt_ms,
-                        baseline_rtt_ms = abr.baseline_rtt_ms,
                         loss_pct = loss_rate * 100.0,
                         goodput_kbps,
                         backlog = backlog_events_in_window,
-                        new_kbps,
-                        "WAN ABR adjusted target bitrate"
+                        bitrate = effective.bitrate_kbps,
+                        fps = effective.target_fps,
+                        "Adjusted streaming limits"
                     );
                 }
-
+                frames_sent = 0;
                 backlog_events_in_window = 0;
                 bytes_sent_in_window = 0;
                 window_start = Instant::now();
@@ -965,12 +1100,41 @@ async fn handle_client_session(
     });
 
     // Control, input, clipboard & display management loop
-    let mut injector = InputInjector::new();
+    let mut injector = InputInjector::new(initial_monitor);
     let mut display_guard = DisplaySessionGuard::new();
     let mut active_monitor = initial_monitor;
+    let report_modes = prism_net::supports_display_modes(&conn);
+    // Driver validation may take over 100 ms. Keep input live and bound the
+    // number of concurrent driver queries to one per session.
+    let load_modes = |index| {
+        tokio::task::spawn_blocking(move || display::display_modes(index, !view_only && !test_pattern))
+    };
+    let mut mode_job = report_modes.then(|| load_modes(active_monitor));
+    let mut offered = None;
     let _ = peer_id;
 
-    while let Ok(msg) = read_control(&mut ctrl_recv).await {
+    loop {
+        // Keep the same read future if the job finishes mid-message. Restarting
+        // a partially consumed length-prefixed read would desync the stream.
+        let next = read_control(&mut ctrl_recv);
+        tokio::pin!(next);
+        let message = loop {
+            let Some(job) = &mut mode_job else { break next.await };
+            tokio::select! {
+                msg = &mut next => break msg,
+                result = job => {
+                    let options = result.unwrap_or_else(|_| display::display_modes(active_monitor, false));
+                    if options.monitor_index != active_monitor {
+                        mode_job = Some(load_modes(active_monitor));
+                        continue;
+                    }
+                    mode_job = None;
+                    let _ = ctrl_tx.send(ControlMessage::DisplayModes(options.clone()));
+                    offered = Some(options);
+                }
+            }
+        };
+        let Ok(msg) = message else { break };
         match msg {
             ControlMessage::Input(ev) => {
                 if !view_only {
@@ -978,8 +1142,12 @@ async fn handle_client_session(
                 }
             }
             ControlMessage::SetStreamConfig(cfg) => {
-                *user_target_config.lock() = cfg;
-                *pending_config.lock() = Some(cfg);
+                policy.lock().configure(caps.resolve(cfg), false);
+            }
+            ControlMessage::SetStreamPolicy { config, adaptive } if supports_refresh => {
+                let mut policy = policy.lock();
+                policy.configure(caps.resolve(config), adaptive);
+                let _ = ctrl_tx.send(policy.status());
             }
             ControlMessage::RequestKeyFrame => {
                 keyframe_requested.store(true, Ordering::Release);
@@ -1020,22 +1188,71 @@ async fn handle_client_session(
                 }
             }
             ControlMessage::SwitchMonitor { monitor_index } => {
-                active_monitor = monitor_index;
-                *pending_monitor.lock() = Some(monitor_index);
+                if enumerate_monitors()
+                    .iter()
+                    .any(|m| m.index == monitor_index)
+                {
+                    active_monitor = monitor_index;
+                    injector.select_monitor(active_monitor);
+                    *pending_monitor.lock() = Some(monitor_index);
+                }
+                offered = None;
+                if report_modes && mode_job.is_none() {
+                    mode_job = Some(load_modes(active_monitor));
+                }
             }
             ControlMessage::SetDisplayMode {
                 width,
                 height,
                 refresh_hz,
             } => {
-                if !view_only {
-                    if let Err(e) =
-                        display_guard.set_display_mode(active_monitor, width, height, refresh_hz)
-                    {
-                        warn!(error = %e, "SetDisplayMode failed");
-                    } else {
-                        keyframe_requested.store(true, Ordering::Release);
+                let requested = prism_proto::DisplayMode {
+                    width,
+                    height,
+                    refresh_hz,
+                };
+                let restore = width == 0 && height == 0;
+                let result = if view_only || test_pattern {
+                    Err(anyhow::anyhow!("此会话不允许切换主机分辨率"))
+                } else if report_modes
+                    && !restore
+                    && !offered
+                        .as_ref()
+                        .is_some_and(|m| m.supported.contains(&requested))
+                {
+                    Err(anyhow::anyhow!(
+                        "主机不支持所选显示模式，请重新选择或使用本地缩放"
+                    ))
+                } else {
+                    display_guard.set_display_mode(active_monitor, width, height, refresh_hz)
+                };
+                match &result {
+                    Ok(actual) => {
+                        if let Some(v_mon) = display_guard.active_monitor_override() {
+                            active_monitor = v_mon;
+                        } else if restore {
+                            active_monitor = 0;
+                        }
+                        // Recreate capture only after a real change. Forcing an IDR
+                        // alone keeps ddagrab's previous desktop dimensions.
+                        let previous = offered.as_mut().and_then(|m| m.current.replace(*actual));
+                        if previous != Some(*actual) || display_guard.active_monitor_override().is_some() || restore {
+                            injector.select_monitor(active_monitor);
+                            *pending_monitor.lock() = Some(active_monitor);
+                            if report_modes {
+                                let updated = crate::display::display_modes(active_monitor, !view_only && !test_pattern);
+                                offered = Some(updated.clone());
+                                let _ = ctrl_tx.send(ControlMessage::DisplayModes(updated));
+                            }
+                        }
                     }
+                    Err(e) => warn!(error = %e, "SetDisplayMode failed"),
+                }
+                if report_modes {
+                    let _ = ctrl_tx.send(ControlMessage::DisplayModeResult {
+                        monitor_index: active_monitor,
+                        result: result.map_err(|e| e.to_string()),
+                    });
                 }
             }
             ControlMessage::SetPrivacyScreen { enabled } => {
@@ -1091,16 +1308,35 @@ async fn handle_client_session(
 
     // Cleanup on disconnect (automatically releases held keys, restores display resolution & screen power!)
     injector.release_all();
-    drop(display_guard);
     running.store(false, Ordering::Relaxed);
     video_task.abort();
     audio_task.abort();
     file_task.abort();
     send_task.abort();
     let _ = capture_thread.join();
+    drop(display_guard);
     let _ = clip_thread.join();
     let _ = cursor_thread.join();
     Ok(())
+}
+
+fn screen_changed(
+    (width, height): (u32, u32),
+    fallback: &Option<(ScreenCapturer, VideoEncoderEngine)>,
+    dda: &Option<ZeroCopyDdaEncoder>,
+) -> Option<ControlMessage> {
+    let (active_codec, color_space) = if let Some(encoder) = dda {
+        (encoder.codec, prism_proto::ColorSpace::Yuv444FullBt709)
+    } else {
+        let (_, encoder) = fallback.as_ref()?;
+        (encoder.active_codec(), encoder.color_space())
+    };
+    Some(ControlMessage::ScreenChanged {
+        width,
+        height,
+        active_codec,
+        color_space,
+    })
 }
 
 fn build_dir_listing(raw_path: &str) -> ControlMessage {
@@ -1306,14 +1542,6 @@ impl WanAbrController {
         }
     }
 
-    fn set_max_bitrate(&mut self, max_bitrate_kbps: u32) {
-        self.max_bitrate_kbps = max_bitrate_kbps.max(2_000);
-        self.min_bitrate_kbps = 2_000u32.min(self.max_bitrate_kbps);
-        if self.cur_bitrate_kbps > self.max_bitrate_kbps {
-            self.cur_bitrate_kbps = self.max_bitrate_kbps;
-        }
-    }
-
     /// Evaluate one 2-second window. Returns `Some((new_bitrate_kbps, request_keyframe))` on change.
     fn update(&mut self, s: AbrSample) -> Option<(u32, bool)> {
         let rtt = s.rtt_ms as f32;
@@ -1328,12 +1556,23 @@ impl WanAbrController {
         }
 
         let rtt_delta_ms = (rtt - self.baseline_rtt_ms).max(0.0);
-        let goodput_constrained = s.send_backlog_events >= 1
+        // On a low-RTT LAN/Wi-Fi link (rtt < 70ms), a brief Wi-Fi jitter spike without
+        // send backlog must NOT trigger WAN congestion step-down (which drops adaptive FPS to 15!).
+        let rtt_queue_spike = rtt_delta_ms >= 35.0 && (rtt >= 70.0 || s.send_backlog_events >= 2);
+        let loss_congested = if rtt < 25.0 && s.send_backlog_events == 0 {
+            s.loss_rate >= 0.08
+        } else {
+            s.loss_rate >= 0.02
+        };
+        // A VBR desktop encoder naturally emits only 1-3 Mbps when mostly static; only treat
+        // low goodput as a bandwidth ceiling when accompanied by sustained backlog AND loss/RTT spike!
+        let goodput_constrained = s.send_backlog_events >= 3
+            && (loss_congested || rtt_queue_spike)
             && s.goodput_kbps > 0
             && s.goodput_kbps < (self.cur_bitrate_kbps.saturating_mul(65) / 100);
-        let congested = s.loss_rate >= 0.02
-            || s.send_backlog_events >= 2
-            || rtt_delta_ms >= 35.0
+        let congested = loss_congested
+            || s.send_backlog_events >= 3
+            || rtt_queue_spike
             || goodput_constrained;
 
         if self.cooldown_windows > 0 {
@@ -1366,7 +1605,8 @@ impl WanAbrController {
                 && self.cooldown_windows == 0
             {
                 let next = (((self.cur_bitrate_kbps as f32) * 1.20) as u32).min(self.max_bitrate_kbps);
-                if next > self.cur_bitrate_kbps + 400 || next == self.max_bitrate_kbps {
+                // A 20% step from the 2 Mbps floor is exactly 400 kbps.
+                if next > self.cur_bitrate_kbps {
                     self.cur_bitrate_kbps = next;
                     self.cooldown_windows = 2;
                     return Some((self.cur_bitrate_kbps, false));
@@ -1455,5 +1695,21 @@ mod abr_tests {
             }
         }
         assert!(recovered > kbps1 + 3_000, "bitrate should recover once congestion clears");
+    }
+
+    #[test]
+    fn abr_never_collapses_vbr_desktop_on_lan_single_backlog() {
+        let mut abr = WanAbrController::new(15_000);
+        // 6ms LAN with VBR desktop naturally emitting ~3 Mbps and a single transient write hiccup
+        for _ in 0..5 {
+            let adj = abr.update(AbrSample {
+                rtt_ms: 6,
+                loss_rate: 0.0,
+                goodput_kbps: 3_045,
+                send_backlog_events: 1,
+            });
+            assert!(adj.is_none(), "VBR desktop on 6ms LAN must not collapse to 2.7 Mbps / 15 FPS");
+            assert_eq!(abr.cur_bitrate_kbps, 15_000);
+        }
     }
 }

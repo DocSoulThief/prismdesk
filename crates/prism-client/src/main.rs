@@ -8,6 +8,7 @@ mod icons;
 mod keymap;
 mod network;
 mod renderer;
+mod response;
 mod theme;
 mod tray;
 mod ui;
@@ -22,14 +23,14 @@ use devices::{
 };
 use host_mgr::{HostServiceManager, HostUiConfig};
 use keymap::keycode_to_scancode;
-use network::{start_session, ConnectParams, ConnectionState, SharedSessionState};
+use network::{start_session, ConnectParams, ConnectionState, DisplayControl, SharedSessionState};
 use parking_lot::Mutex;
 use prism_net::ConnectTarget;
 use prism_proto::{
     parse_peer_id, ControlMessage, CursorShapeKind, InputEvent, MouseButton, StreamConfig,
     VideoCodec,
 };
-use renderer::{VideoRenderer, VideoViewport, ViewScaleMode};
+use renderer::{VideoRenderer, VideoView, VideoViewport, ViewScaleMode};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,11 +119,13 @@ struct UiForm {
     codec: VideoCodec,
     bitrate_mbps: u32,
     target_fps: u16,
+    adaptive_fps: bool,
     cq: u8,
     show_hud: bool,
     relative_mouse: bool,
+    hide_local_cursor: bool,
     fullscreen: bool,
-    pixel_1to1: bool,
+    view: VideoView,
     swap_cmd_ctrl: bool,
     privacy_screen: bool,
     auto_reconnect: bool,
@@ -163,11 +166,13 @@ impl UiForm {
             codec,
             bitrate_mbps: 15,
             target_fps: 60,
+            adaptive_fps: true,
             cq: 20,
             show_hud: true,
             relative_mouse: false,
+            hide_local_cursor: false,
             fullscreen: false,
-            pixel_1to1: false,
+            view: VideoView::new(ViewScaleMode::Fit),
             swap_cmd_ctrl: cfg!(target_os = "macos"),
             privacy_screen: false,
             auto_reconnect: true,
@@ -192,6 +197,7 @@ impl UiForm {
         self.codec = d.codec;
         self.bitrate_mbps = d.bitrate_mbps;
         self.target_fps = d.target_fps;
+        self.adaptive_fps = d.uses_adaptive_fps();
         self.force_relay = d.force_relay;
     }
 
@@ -216,18 +222,35 @@ impl UiForm {
             codec: self.codec,
             bitrate_mbps: self.bitrate_mbps,
             target_fps: self.target_fps,
+            adaptive_fps: Some(self.adaptive_fps),
             force_relay: self.force_relay,
         }
     }
 
-    fn stream_config(&self) -> StreamConfig {
+    fn stream_config(&self, viewer_fps: u16) -> StreamConfig {
         StreamConfig {
             codec: self.codec,
             bitrate_kbps: self.bitrate_mbps * 1000,
-            target_fps: self.target_fps,
+            target_fps: if self.adaptive_fps { viewer_fps } else { self.target_fps },
             cq: self.cq,
         }
     }
+}
+
+fn viewer_fps(millihertz: Option<u32>) -> u16 {
+    millihertz
+        .filter(|&rate| rate != 0)
+        .map(|rate| (rate.saturating_add(500) / 1000).clamp(15, 144) as u16)
+        .unwrap_or(60)
+}
+
+#[test]
+fn automatic_refresh_tracks_the_viewer_with_a_safe_fallback() {
+    assert_eq!(viewer_fps(None), 60);
+    assert_eq!(viewer_fps(Some(0)), 60);
+    assert_eq!(viewer_fps(Some(59_940)), 60);
+    assert_eq!(viewer_fps(Some(119_880)), 120);
+    assert_eq!(viewer_fps(Some(220_000)), 144);
 }
 
 struct GpuState {
@@ -266,6 +289,11 @@ struct PrismApp {
     reconnect_attempts: u8,
     last_reconnect_try: Option<Instant>,
     auto_fit_applied: bool,
+    viewer_fps: u16,
+    pointer: Option<[f32; 2]>,
+    pan_tick: Instant,
+    held_buttons: Vec<MouseButton>,
+    relative_remainder: [f64; 2],
     scroll_accum_x: f32,
     scroll_accum_y: f32,
     device_thumbs: HashMap<String, egui::TextureHandle>,
@@ -366,11 +394,26 @@ impl PrismApp {
             self.sync_probe_targets();
         }
 
+        self.auto_fit_applied = false;
+        self.pointer = None;
+        self.held_buttons.clear();
+        self.relative_remainder = [0.0; 2];
+        self.scroll_accum_x = 0.0;
+        self.scroll_accum_y = 0.0;
+        self.form.selected_monitor = 0;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.last_viewport = VideoViewport::default();
+            gpu.video_renderer.has_frame = false;
+        }
+        self.viewer_fps = viewer_fps(self.gpu.as_ref()
+            .and_then(|gpu| gpu.window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz()));
         let params = ConnectParams {
             target,
             peer_id,
             password: self.form.password.clone(),
-            preferred_config: self.form.stream_config(),
+            preferred_config: self.form.stream_config(self.viewer_fps),
+            adaptive_fps: self.form.adaptive_fps,
         };
         let proxy = self.proxy.clone();
         let repaint_queued = self.repaint_queued.clone();
@@ -388,6 +431,8 @@ impl PrismApp {
 
     fn toggle_relative_mouse(&mut self, enable: bool) {
         self.form.relative_mouse = enable;
+        self.pointer = None;
+        self.relative_remainder = [0.0; 2];
         if let Some(ref gpu) = self.gpu {
             if enable {
                 let _ = gpu
@@ -418,34 +463,56 @@ impl PrismApp {
         }
     }
 
-    fn request_fit_client_resolution(&self) {
-        let Some(ref gpu) = self.gpu else {
+    fn request_fit_client_resolution(&self, display: &DisplayControl) {
+        let DisplayControl::Ready(options) = display else { return };
+        let Some(gpu) = &self.gpu else { return };
+        let target = gpu
+            .window
+            .current_monitor()
+            .map(|monitor| monitor.size())
+            .unwrap_or_else(|| gpu.window.inner_size());
+        let Some(mode) = options.best_fit(target.width, target.height) else {
+            self.shared
+                .set_toast("主机没有合适的显示模式，可使用本地缩放");
             return;
         };
-        let Some(mon) = gpu.window.current_monitor() else {
+        if options.current == Some(mode) {
+            self.shared
+                .set_toast(format!("当前分辨率已适配 · {}×{}", mode.width, mode.height));
             return;
-        };
-        let phys = mon.size();
-        let aspect = (phys.width as f32) / (phys.height.max(1) as f32);
-        // Pick crisp standard resolution matching client's display aspect ratio (16:10 Mac Retina vs 16:9)
-        let (w, h) = if (aspect - 1.6).abs() < 0.08 {
-            if phys.width >= 2400 {
-                (2560, 1600)
-            } else {
-                (1920, 1200)
-            }
-        } else if phys.width >= 2400 {
-            (2560, 1440)
-        } else {
-            (1920, 1080)
-        };
+        }
         self.shared.send_control(ControlMessage::SetDisplayMode {
-            width: w,
-            height: h,
-            refresh_hz: self.form.target_fps as u32,
+            width: mode.width,
+            height: mode.height,
+            refresh_hz: mode.refresh_hz,
         });
-        self.shared
-            .set_toast(format!("已请求主机适配本机分辨率 ({w}×{h})"));
+    }
+
+    fn set_view(&mut self, mode: ViewScaleMode) {
+        self.form.view = VideoView::new(mode);
+        self.request_redraw_coalesced();
+    }
+
+    fn remote_pointer(&self) -> Option<(f32, f32)> {
+        let [x, y] = self.pointer?;
+        let gpu = self.gpu.as_ref().filter(|g| g.video_renderer.has_frame)?;
+        gpu.last_viewport.map_pointer(x, y)
+    }
+
+    fn zoom(&mut self, factor: f32, anchor: Option<[f32; 2]>) {
+        let Some(gpu) = &self.gpu else { return };
+        if gpu.video_renderer.has_frame {
+            self.form.view.zoom_at(
+                [gpu.surface_config.width, gpu.surface_config.height],
+                [
+                    gpu.video_renderer.video_width,
+                    gpu.video_renderer.video_height,
+                ],
+                factor,
+                anchor,
+            );
+            self.request_redraw_coalesced();
+        }
     }
 
     fn send_combo(&self, keys: &[(u16, bool)]) {
@@ -514,7 +581,7 @@ impl PrismApp {
         };
 
         let ready_frame = self.shared.latest_frame.lock().take();
-        let decoded_at = ready_frame.as_ref().map(|ready| ready.decoded_at);
+        let frame_time = ready_frame.as_ref().map(|ready| (ready.decoded_at, ready.host_us));
         if let Some(ready) = ready_frame {
             let frame = ready.frame;
             let upload_t0 = Instant::now();
@@ -579,16 +646,42 @@ impl PrismApp {
 
         let win_w = gpu.surface_config.width;
         let win_h = gpu.surface_config.height;
-        gpu.video_renderer.scale_mode = if self.form.pixel_1to1 {
-            ViewScaleMode::Pixel1To1
-        } else {
-            ViewScaleMode::Fit
-        };
-        gpu.last_viewport = gpu.video_renderer.render(&gpu.queue, &mut encoder, &view, win_w, win_h);
-
+        let view_size = [win_w, win_h];
+        let video_size = [
+            gpu.video_renderer.video_width,
+            gpu.video_renderer.video_height,
+        ];
+        let mut viewport = self.form.view.viewport(view_size, video_size);
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.pan_tick).as_secs_f32();
+        self.pan_tick = now;
+        let panning = self.pointer.is_some_and(|pos| {
+            gpu.video_renderer.has_frame
+                && !gpu.egui_ctx.is_pointer_over_area()
+                && self.form.view.pan_at_edge(viewport, pos, elapsed)
+        });
+        if panning {
+            viewport = self.form.view.viewport(view_size, video_size);
+        }
+        let previous_viewport = gpu.last_viewport;
+        gpu.last_viewport = viewport;
+        gpu.video_renderer
+            .render(&gpu.queue, &mut encoder, &view, viewport);
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let conn_state = self.shared.conn_state.lock().clone();
-        let stats = self.shared.stats.lock().clone();
+        let (stats, tick) = {
+            let mut stats = self.shared.stats.lock();
+            let tick = stats.sample_rates(Instant::now());
+            (stats.clone(), tick)
+        };
+        let mut viewer_changed = false;
+        if tick && matches!(conn_state, ConnectionState::Connected { .. }) {
+            if let Some(hz) = gpu.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()) {
+                let rate = viewer_fps(Some(hz));
+                viewer_changed = self.viewer_fps != rate;
+                self.viewer_fps = rate;
+            }
+        }
         let toast = self.shared.active_toast();
         let mut is_muted = self.shared.audio_muted.load(Ordering::Relaxed);
 
@@ -596,13 +689,25 @@ impl PrismApp {
 
         // Track connection drops for automatic reconnect & optional auto-fit resolution
         let mut auto_fit_now = false;
-        if matches!(conn_state, ConnectionState::Connected { .. }) {
+        if let ConnectionState::Connected {
+            display,
+            active_codec,
+            available_codecs,
+            ..
+        } = &conn_state
+        {
+            if !available_codecs.contains(&self.form.codec) {
+                self.form.codec = *active_codec;
+            }
             self.was_connected = true;
             self.reconnect_attempts = 0;
             self.last_reconnect_try = None;
-            if self.form.auto_fit_resolution && !self.auto_fit_applied {
-                self.auto_fit_applied = true;
-                auto_fit_now = true;
+            if let DisplayControl::Ready(options) = display {
+                self.form.selected_monitor = options.monitor_index;
+                if self.form.auto_fit_resolution && !self.auto_fit_applied {
+                    self.auto_fit_applied = true;
+                    auto_fit_now = !options.supported.is_empty();
+                }
             }
         } else {
             self.auto_fit_applied = false;
@@ -641,7 +746,7 @@ impl PrismApp {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .map(str::to_string);
-        let viewport_1to1_norm = if self.form.pixel_1to1
+        let cropped_viewport = if gpu.video_renderer.has_frame
             && (gpu.last_viewport.src_w < 0.999 || gpu.last_viewport.src_h < 0.999)
         {
             Some((
@@ -682,7 +787,7 @@ impl PrismApp {
                 hovered_file_name: hovered_file_name.as_deref(),
                 hud_auto_collapsed,
                 hud_hovered_now: &mut hud_hovered_now,
-                viewport_1to1_norm,
+                cropped_viewport,
             };
             act = ui::render_ui(ctx, &mut view);
         });
@@ -699,7 +804,7 @@ impl PrismApp {
             && !gpu.egui_ctx.is_pointer_over_area()
         {
             let shape = *self.shared.cursor_shape.lock();
-            if shape == CursorShapeKind::Hidden {
+            if self.form.hide_local_cursor || shape == CursorShapeKind::Hidden {
                 gpu.window.set_cursor_visible(false);
             } else {
                 gpu.window.set_cursor_visible(true);
@@ -750,9 +855,13 @@ impl PrismApp {
 
         gpu.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-        if let Some(decoded_at) = decoded_at {
-            self.shared.stats.lock().decode_to_present_ms =
-                Some(decoded_at.elapsed().as_secs_f32() * 1000.0);
+        if let Some((decoded_at, host_us)) = frame_time {
+            self.shared.presented(decoded_at, host_us);
+        }
+        if gpu.video_renderer.has_frame && previous_viewport != viewport {
+            if let Some((x, y)) = self.pointer.and_then(|[x, y]| viewport.map_pointer(x, y)) {
+                self.shared.send_input(InputEvent::MouseMoveAbs { x, y });
+            }
         }
 
         // Execute deferred UI actions
@@ -833,9 +942,26 @@ impl PrismApp {
                 g.video_renderer.has_frame = false;
             }
         }
-        if act.apply_stream {
-            self.shared
-                .send_control(ControlMessage::SetStreamConfig(self.form.stream_config()));
+        if act.apply_stream || (viewer_changed && self.form.adaptive_fps) {
+            let config = self.form.stream_config(self.viewer_fps);
+            let message = if stats.refresh_supported {
+                ControlMessage::SetStreamPolicy { config, adaptive: self.form.adaptive_fps }
+            } else {
+                ControlMessage::SetStreamConfig(config)
+            };
+            self.shared.send_control(message);
+            if act.apply_stream {
+                if let Some(device) = self.saved_devices.iter_mut().find(|d| {
+                    self.active_thumb_key.as_ref() == Some(&d.thumb_key())
+                }) {
+                    if act.remember_codec {
+                        device.codec = self.form.codec;
+                    }
+                    device.target_fps = self.form.target_fps;
+                    device.adaptive_fps = Some(self.form.adaptive_fps);
+                    save_devices(&self.saved_devices);
+                }
+            }
         }
         if act.keyframe {
             self.shared.send_control(ControlMessage::RequestKeyFrame);
@@ -846,38 +972,42 @@ impl PrismApp {
         if act.toggle_fs {
             self.toggle_fullscreen();
         }
-        if let Some(enable_1to1) = act.toggle_pixel_1to1 {
-            self.form.pixel_1to1 = enable_1to1;
-            if let Some(ref mut gpu) = self.gpu {
-                gpu.video_renderer.scale_mode = if enable_1to1 {
-                    ViewScaleMode::Pixel1To1
-                } else {
-                    ViewScaleMode::Fit
-                };
-                if enable_1to1 {
-                    let vw = gpu.video_renderer.video_width as f32;
-                    let vh = gpu.video_renderer.video_height as f32;
-                    let ww = gpu.surface_config.width as f32;
-                    let wh = gpu.surface_config.height as f32;
-                    gpu.video_renderer.pan_x = ((vw - ww) * 0.5).max(0.0).floor();
-                    gpu.video_renderer.pan_y = ((vh - wh) * 0.5).max(0.0).floor();
-                }
-            }
-            self.request_redraw_coalesced();
+        if let Some(mode) = act.view_mode {
+            self.set_view(mode);
+        }
+        if let Some(factor) = act.zoom_factor {
+            self.zoom(factor, None);
         }
         if let Some(mon) = act.switch_monitor {
+            self.pointer = None;
+            if let ConnectionState::Connected { display, .. } = &mut *self.shared.conn_state.lock()
+            {
+                if !matches!(display, DisplayControl::Legacy) {
+                    *display = DisplayControl::Loading;
+                }
+            }
             self.shared
                 .send_control(ControlMessage::SwitchMonitor { monitor_index: mon });
+        } else if act.fit_client_res || auto_fit_now {
+            if let ConnectionState::Connected { display, .. } = &conn_state {
+                self.request_fit_client_resolution(display);
+            }
         }
-        if act.fit_client_res || auto_fit_now {
-            self.request_fit_client_resolution();
-        }
-        if let Some((w, h, hz)) = act.set_res {
+        if let Some((width, height, refresh_hz)) = act.set_res {
             self.shared.send_control(ControlMessage::SetDisplayMode {
-                width: w,
-                height: h,
-                refresh_hz: hz,
+                width,
+                height,
+                refresh_hz,
             });
+            if matches!(
+                conn_state,
+                ConnectionState::Connected {
+                    display: DisplayControl::Legacy,
+                    ..
+                }
+            ) {
+                self.shared.set_toast("已请求切换，旧版主机无法回报结果");
+            }
         }
         if let Some(priv_on) = act.set_privacy {
             self.shared
@@ -931,7 +1061,7 @@ impl PrismApp {
             }
         }
         // If a newer frame arrived while we were presenting, schedule the next redraw immediately
-        if self.shared.latest_frame.lock().is_some() {
+        if panning || self.shared.latest_frame.lock().is_some() {
             self.request_redraw_coalesced();
         }
     }
@@ -998,8 +1128,18 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             .unwrap_or(caps.formats[0]);
 
         let size = window.inner_size();
-        // Use Fifo (VSync) on all platforms so idle GUI never spins at 100% CPU on high-Hz monitors
-        let present_mode = wgpu::PresentMode::Fifo;
+        // Event-driven renderer (never spins while idle): prefer Mailbox (tear-free lowest latency),
+        // then Immediate on macOS (WindowServer always composites tear-free, eliminating the 16-21ms
+        // CAMetalLayer Fifo nextDrawable stall!), falling back to Fifo.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if cfg!(target_os = "macos")
+            && caps.present_modes.contains(&wgpu::PresentMode::Immediate)
+        {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1084,8 +1224,7 @@ impl ApplicationHandler<UserEvent> for PrismApp {
     ) {
         if self.form.relative_mouse && self.is_connected() {
             if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-                let ix = dx.round() as i32;
-                let iy = dy.round() as i32;
+                let [ix, iy] = accumulate_motion(&mut self.relative_remainder, [dx, dy]);
                 if ix != 0 || iy != 0 {
                     self.shared
                         .send_input(InputEvent::MouseMoveRel { dx: ix, dy: iy });
@@ -1100,6 +1239,15 @@ impl ApplicationHandler<UserEvent> for PrismApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // Route trackpad magnification to the desktop, not egui's interface zoom.
+        if let WindowEvent::PinchGesture { delta, .. } = &event {
+            if self.is_connected() {
+                if *delta != 0.0 && !self.form.relative_mouse {
+                    self.zoom((*delta as f32).exp(), self.pointer);
+                }
+                return;
+            }
+        }
         let (egui_consumed, egui_repaint) = if let Some(ref mut gpu) = self.gpu {
             let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
             (resp.consumed, resp.repaint)
@@ -1170,7 +1318,12 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                     self.request_redraw_coalesced();
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer = None;
+            }
             WindowEvent::Focused(false) => {
+                self.pointer = None;
+                self.held_buttons.clear();
                 if self.is_connected() {
                     self.shared.send_input(InputEvent::ReleaseAll);
                     if self.form.relative_mouse {
@@ -1183,30 +1336,28 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
                         state,
+                        repeat,
                         ..
                     },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
-                if pressed && self.is_connected() {
-                    if code == KeyCode::F8 {
-                        self.form.pixel_1to1 = !self.form.pixel_1to1;
-                        if let Some(ref mut gpu) = self.gpu {
-                            gpu.video_renderer.scale_mode = if self.form.pixel_1to1 {
-                                ViewScaleMode::Pixel1To1
-                            } else {
-                                ViewScaleMode::Fit
-                            };
-                            if self.form.pixel_1to1 {
-                                let vw = gpu.video_renderer.video_width as f32;
-                                let vh = gpu.video_renderer.video_height as f32;
-                                let ww = gpu.surface_config.width as f32;
-                                let wh = gpu.surface_config.height as f32;
-                                gpu.video_renderer.pan_x = ((vw - ww) * 0.5).max(0.0).floor();
-                                gpu.video_renderer.pan_y = ((vh - wh) * 0.5).max(0.0).floor();
-                            }
-                        }
+                if self.is_connected()
+                    && matches!(
+                        code,
+                        KeyCode::F8 | KeyCode::F9 | KeyCode::F10 | KeyCode::F11
+                    )
+                {
+                    if !pressed || repeat {
+                        return;
+                    }
+                    if code == KeyCode::F7 {
+                        self.form.hide_local_cursor = !self.form.hide_local_cursor;
                         self.request_redraw_coalesced();
+                        return;
+                    }
+                    if code == KeyCode::F8 {
+                        self.set_view(self.form.view.mode.toggle_pixels());
                         return;
                     }
                     if code == KeyCode::F9 {
@@ -1246,87 +1397,61 @@ impl ApplicationHandler<UserEvent> for PrismApp {
                         self.request_redraw_coalesced();
                     }
                 }
+                let previous = self.pointer.take();
                 if self.is_connected() && !self.form.relative_mouse && !egui_consumed {
-                    let mut panned = false;
-                    if let Some(ref mut gpu) = self.gpu {
-                        // In 1:1 physical pixel mode, moving cursor into the outer 12% edge margin smoothly pans
-                        if self.form.pixel_1to1 {
-                            let ww = gpu.surface_config.width as f32;
-                            let wh = gpu.surface_config.height as f32;
-                            let vw = gpu.video_renderer.video_width as f32;
-                            let vh = gpu.video_renderer.video_height as f32;
-                            let max_px = (vw - ww).max(0.0);
-                            let max_py = (vh - wh).max(0.0);
-                            let px = position.x as f32;
-                            let py = position.y as f32;
-                            if max_px > 0.0 && ww > 1.0 {
-                                let edge = (ww * 0.12).max(48.0);
-                                let step = if px < edge {
-                                    -((1.0 - px / edge) * 32.0)
-                                } else if px > ww - edge {
-                                    ((px - (ww - edge)) / edge) * 32.0
-                                } else {
-                                    0.0
-                                };
-                                if step.abs() >= 1.0 {
-                                    let next = (gpu.video_renderer.pan_x + step).clamp(0.0, max_px).floor();
-                                    if (next - gpu.video_renderer.pan_x).abs() >= 1.0 {
-                                        gpu.video_renderer.pan_x = next;
-                                        panned = true;
-                                    }
-                                }
-                            }
-                            if max_py > 0.0 && wh > 1.0 {
-                                let edge = (wh * 0.12).max(48.0);
-                                let step = if py < edge {
-                                    -((1.0 - py / edge) * 32.0)
-                                } else if py > wh - edge {
-                                    ((py - (wh - edge)) / edge) * 32.0
-                                } else {
-                                    0.0
-                                };
-                                if step.abs() >= 1.0 {
-                                    let next = (gpu.video_renderer.pan_y + step).clamp(0.0, max_py).floor();
-                                    if (next - gpu.video_renderer.pan_y).abs() >= 1.0 {
-                                        gpu.video_renderer.pan_y = next;
-                                        panned = true;
-                                    }
-                                }
-                            }
+                    // A stationary pointer over a black bar may enter the video after zoom.
+                    self.pointer = Some([position.x as f32, position.y as f32]);
+                    if let Some((x, y)) = self.remote_pointer() {
+                        self.shared.send_input(InputEvent::MouseMoveAbs { x, y });
+                        if previous.is_none() {
+                            self.pan_tick = Instant::now();
                         }
-                        if let Some((nx, ny)) =
-                            gpu.last_viewport
-                                .map_pointer(position.x as f32, position.y as f32)
-                        {
-                            self.shared
-                                .send_input(InputEvent::MouseMoveAbs { x: nx, y: ny });
+                        if self.gpu.as_ref().is_some_and(|g| {
+                            g.last_viewport.src_w < 1.0 || g.last_viewport.src_h < 1.0
+                        }) {
+                            self.request_redraw_coalesced();
                         }
-                    }
-                    if panned {
-                        self.request_redraw_coalesced();
                     }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if self.is_connected() && (!egui_consumed || self.form.relative_mouse) {
-                    let mapped = match button {
-                        WinitMouseButton::Left => Some(MouseButton::Left),
-                        WinitMouseButton::Right => Some(MouseButton::Right),
-                        WinitMouseButton::Middle => Some(MouseButton::Middle),
-                        WinitMouseButton::Back => Some(MouseButton::Back),
-                        WinitMouseButton::Forward => Some(MouseButton::Forward),
-                        _ => None,
-                    };
-                    if let Some(btn) = mapped {
-                        self.shared.send_input(InputEvent::MouseButton {
-                            button: btn,
-                            pressed: state == ElementState::Pressed,
-                        });
-                    }
+                let button = match button {
+                    WinitMouseButton::Left => MouseButton::Left,
+                    WinitMouseButton::Right => MouseButton::Right,
+                    WinitMouseButton::Middle => MouseButton::Middle,
+                    WinitMouseButton::Back => MouseButton::Back,
+                    WinitMouseButton::Forward => MouseButton::Forward,
+                    _ => return,
+                };
+                if !self.is_connected() {
+                    return;
                 }
+                let pressed = state == ElementState::Pressed;
+                if pressed {
+                    // Black bars and local HUD buttons are not remote input targets.
+                    if !self.form.relative_mouse {
+                        if egui_consumed {
+                            return;
+                        }
+                        let Some((x, y)) = self.remote_pointer() else { return };
+                        self.shared.send_input(InputEvent::MouseMoveAbs { x, y });
+                    }
+                    self.held_buttons.push(button);
+                } else {
+                    // A drag can end on the HUD or outside the video viewport.
+                    if !self.held_buttons.contains(&button) {
+                        return;
+                    }
+                    self.held_buttons.retain(|b| *b != button);
+                }
+                self.shared
+                    .send_input(InputEvent::MouseButton { button, pressed });
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.is_connected() && !egui_consumed {
+                if self.is_connected()
+                    && !egui_consumed
+                    && (self.form.relative_mouse || self.remote_pointer().is_some())
+                {
                     match delta {
                         MouseScrollDelta::LineDelta(x, y) => {
                             self.shared.send_input(InputEvent::MouseWheel { dx: x, dy: y });
@@ -1366,6 +1491,27 @@ impl ApplicationHandler<UserEvent> for PrismApp {
             _ => {}
         }
     }
+}
+
+fn accumulate_motion(remainder: &mut [f64; 2], delta: [f64; 2]) -> [i32; 2] {
+    std::array::from_fn(|i| {
+        let total = remainder[i] + delta[i];
+        let pixels = total.round() as i32;
+        remainder[i] = total - f64::from(pixels);
+        pixels
+    })
+}
+
+#[test]
+fn fractional_motion_preserves_signed_distance() {
+    let mut remainder = [0.; 2];
+    let mut moved = [0; 2];
+    for _ in 0..100 {
+        let [x, y] = accumulate_motion(&mut remainder, [0.1, -0.25]);
+        moved[0] += x;
+        moved[1] += y;
+    }
+    assert_eq!(moved, [10, -25]);
 }
 
 fn map_cursor_icon(shape: CursorShapeKind) -> CursorIcon {
@@ -1630,6 +1776,11 @@ fn main() -> Result<()> {
         reconnect_attempts: 0,
         last_reconnect_try: None,
         auto_fit_applied: false,
+        viewer_fps: 60,
+        pointer: None,
+        pan_tick: Instant::now(),
+        held_buttons: Vec::new(),
+        relative_remainder: [0.0; 2],
         scroll_accum_x: 0.0,
         scroll_accum_y: 0.0,
         device_thumbs: HashMap::new(),

@@ -3,9 +3,11 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=src/mac_sck.m");
         println!("cargo:rerun-if-changed=src/mac_vt_enc.m");
+        println!("cargo:rerun-if-changed=src/mac_vdisplay.m");
         cc::Build::new()
             .file("src/mac_sck.m")
             .file("src/mac_vt_enc.m")
+            .file("src/mac_vdisplay.m")
             .flag("-fobjc-arc")
             .flag("-mmacosx-version-min=12.3")
             .compile("prism_mac_native");

@@ -11,7 +11,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t fps;
-    int64_t frame_index;
+    CMTime first_pts;
     uint8_t* out_buf;
     size_t out_len;
     size_t out_cap;
@@ -210,8 +210,12 @@ int prism_vt_enc_encode(
         CVPixelBufferUnlockBaseAddress(pb, 0);
 
         NSDictionary* frameProps = force_kf ? @{ (id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES } : nil;
-        CMTime pts = CMTimeMake(enc->frame_index++, (int32_t)enc->fps);
-        CMTime dur = CMTimeMake(1, (int32_t)enc->fps);
+        // Frame arrival varies with desktop activity and the viewer's refresh rate.
+        // Use elapsed host time so rate control sees the real spacing between frames.
+        CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+        if (!CMTIME_IS_VALID(enc->first_pts)) enc->first_pts = now;
+        CMTime pts = CMTimeSubtract(now, enc->first_pts);
+        CMTime dur = kCMTimeInvalid;
 
         enc->out_ready = 0;
         enc->out_len = 0;
