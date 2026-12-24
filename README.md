@@ -109,3 +109,10 @@ open dist/PrismDesk.app
 - **`F9`**：显示 / 隐藏顶部原画监控与切换栏（HUD）
 - **`F10`**：开启 / 关闭相对鼠标锁定模式（适用于 3D 建模、FPS 游戏）
 - **`F11`**：切换无边框全屏 / 窗口模式
+
+## 使用限制与开源协议
+
+本项目基于 **MIT License + 禁止 Claude 蒸馏附加条款** 发布，详见 [LICENSE](LICENSE)。
+
+> **禁止 Claude 蒸馏声明（No Claude Distillation）**：  
+> 严禁将本仓库的任何源代码、文档、提交记录、Issue 或衍生数据用于 Anthropic Claude 模型（及任何 Claude 衍生模型/服务）的训练、微调、对齐或知识蒸馏。
